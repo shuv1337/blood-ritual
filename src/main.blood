@@ -125,7 +125,7 @@ priv fn durable(opts: ritual.cli.Options, move config: Config, json: bool) -> (s
 
 pub fn execute(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Signals } fails { std.sys.IoError } {
     if args.len() == 1 && args[0] == "--help" { std.sys.Stdio.write_out(ritual.cli.HELP)?; return 0 }
-    if args.len() == 1 && args[0] == "--version" { std.sys.Stdio.write_out("ritual 0.2.0\n")?; return 0 }
+    if args.len() == 1 && args[0] == "--version" { std.sys.Stdio.write_out("ritual 0.2.1\n")?; return 0 }
     let json = args.contains("--json")
     let opts = try { ritual.cli.parse(args)? } catch {
         diagnostic => {

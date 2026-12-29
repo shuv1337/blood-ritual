@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="docs/media/hero.svg" width="100%" alt="Blood Ritual. A durable job scheduler in pure Blood 0.0.26. Every run is claimed on disk before it starts. Zero FFI. Version 0.2.0 adds concurrent supervision, SIGHUP live reload and bounded journal compaction. The CLI starts in 0.45 ms, the idle daemon uses 1.2 MiB PSS with 17 jobs, and the executable is 1.0 MB.">
+<img src="docs/media/hero.svg" width="100%" alt="Blood Ritual. A durable job scheduler in pure Blood 0.0.26. Every run is claimed on disk before it starts. Zero FFI. Version 0.2.1 has concurrent supervision, SIGHUP live reload and bounded journal compaction. The CLI starts in 0.45 ms, the idle daemon uses 1.2 MiB PSS with 17 jobs, and the executable is 1.0 MB.">
 
-<a href="https://github.com/shuv1337/blood-ritual/releases/tag/v0.2.0"><img alt="Ritual v0.2.0" src="https://img.shields.io/badge/ritual-v0.2.0-e11d38?style=flat-square&amp;labelColor=0a0809"></a> <img alt="Blood 0.0.26" src="https://img.shields.io/badge/blood-0.0.26-e11d38?style=flat-square&amp;labelColor=0a0809"> <img alt="Pure Blood · Zero FFI" src="https://img.shields.io/badge/Pure%20Blood-Zero%20FFI-e11d38?style=flat-square&amp;labelColor=0a0809"> <img alt="48 tests" src="https://img.shields.io/badge/tests-48-e11d38?style=flat-square&amp;labelColor=0a0809"><br>
+<a href="https://github.com/shuv1337/blood-ritual/releases/tag/v0.2.1"><img alt="Ritual v0.2.1" src="https://img.shields.io/badge/ritual-v0.2.1-e11d38?style=flat-square&amp;labelColor=0a0809"></a> <img alt="Blood 0.0.26" src="https://img.shields.io/badge/blood-0.0.26-e11d38?style=flat-square&amp;labelColor=0a0809"> <img alt="Pure Blood · Zero FFI" src="https://img.shields.io/badge/Pure%20Blood-Zero%20FFI-e11d38?style=flat-square&amp;labelColor=0a0809"> <img alt="48 tests" src="https://img.shields.io/badge/tests-48-e11d38?style=flat-square&amp;labelColor=0a0809"><br>
 <img alt="1.0 MB binary" src="https://img.shields.io/badge/binary-1.0%20MB-e11d38?style=flat-square&amp;labelColor=0a0809"> <img alt="1.2 MiB idle PSS" src="https://img.shields.io/badge/idle%20PSS-1.2%20MiB-e11d38?style=flat-square&amp;labelColor=0a0809"> <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-e11d38?style=flat-square&amp;labelColor=0a0809"></a>
 
 [What you get](#what-you-get) · [Numbers](#numbers) · [Architecture](#architecture) · [Contracts](#contracts--trust-boundaries) · [Try it](#try-it) · [What works](#what-works) · [What doesn't](#what-doesnt-yet)
@@ -25,7 +25,7 @@
 
 ## Numbers
 
-<img src="docs/media/bench.svg" width="100%" alt="Ritual v0.2.0 medians against a Python reference with matched durability. CLI startup (version) 19.0 times faster. strict validate (1 job) 53.6 times faster. 1,000 IANA DST events 34.7 times faster. idle memory (PSS, 17 jobs) 9.4 times lighter. compacted status (10k to 5k) 39.6 times faster. compacted logs (10k to 5k) 41.5 times faster. durable run (initialized) 1.5 times faster. recover 1,000 attempts 1.8 times faster. Exact values follow in the README.">
+<img src="docs/media/bench.svg" width="100%" alt="Ritual v0.2.1 medians against a Python reference with matched durability. CLI startup (version) 19.0 times faster. strict validate (1 job) 53.6 times faster. 1,000 IANA DST events 34.7 times faster. idle memory (PSS, 17 jobs) 9.4 times lighter. compacted status (10k to 5k) 39.6 times faster. compacted logs (10k to 5k) 41.5 times faster. durable run (initialized) 1.5 times faster. recover 1,000 attempts 1.8 times faster. Exact values follow in the README.">
 
 Both sides do the same work. The Python reference reads the same specs, takes the same lock and syncs the same three records to disk for each run. Ritual starts in under half a millisecond. Durable runs are closer because disk syncs take most of the time.
 
@@ -60,7 +60,7 @@ Both sides do the same work. The Python reference reads the same specs, takes th
 | Python standard library, counted separately (bytes) | — | 69,146,380 | — |
 
 - **Dispatch is close, and bursts are slow.** One writer records every start, so jobs due together wait for each other's disk syncs. The worst start came 371 ms late. The 100 ms tick doesn't cap that delay.
-- **The build is newer than the download.** These numbers come from `main`, which still reports `0.2.0` but wakes at job deadlines. The [v0.2.0 release](https://github.com/shuv1337/blood-ritual/releases/tag/v0.2.0) wakes on a fixed tick. In the same dispatch test, its median start delay was 184 ms and its worst was 360 ms.
+- **The download is the build measured here.** The [v0.2.1 release](https://github.com/shuv1337/blood-ritual/releases/tag/v0.2.1) wakes at job deadlines. Its `--version` prints `0.2.0` because the version string was updated after the tag. The [v0.2.0 release](https://github.com/shuv1337/blood-ritual/releases/tag/v0.2.0) wakes on a fixed tick. In the same dispatch test, its median start delay was 184 ms and its worst was 360 ms.
 - **The reference is a test program.** It covers only the paths measured here. These results don't rank cron or systemd.
 - **Compaction works.** Going from 10,000 to 5,000 finished attempts cut the journal from 10,447,045 to 315,449 bytes. Both `status` and `logs` rows read that same file.
 
@@ -136,8 +136,8 @@ Only `run` and `daemon` can start a job. Both must commit a claim first.
 You need Linux x86-64, `/bin/kill` and IANA zoneinfo.
 
 ```sh
-V=blood-ritual-v0.2.0-linux-x86_64
-curl -fsSLO "https://github.com/shuv1337/blood-ritual/releases/download/v0.2.0/{$V.tar.gz,SHA256SUMS}"
+V=blood-ritual-v0.2.1-linux-x86_64
+curl -fsSLO "https://github.com/shuv1337/blood-ritual/releases/download/v0.2.1/{$V.tar.gz,SHA256SUMS}"
 sha256sum -c SHA256SUMS && tar xzf "$V.tar.gz" && cd "$V"
 ```
 

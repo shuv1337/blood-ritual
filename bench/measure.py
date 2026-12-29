@@ -474,8 +474,8 @@ def metadata():
     binaries = {name: command(["sha256sum", value[0]]).split()[0]
                 for name, value in (("ritual", R), ("ritual_fixed_tick", BASE), ("ritual_v010", OLD)) if value}
     version = command(R + ["--version"]).strip()
-    assert version == "ritual 0.2.0"
-    assert not BASE or command(BASE + ["--version"]).strip() == version
+    assert version.startswith("ritual 0.2.")
+    assert not BASE or command(BASE + ["--version"]).strip() == "ritual 0.2.0"
     assert not OLD or command(OLD + ["--version"]).strip() == "ritual 0.1.0"
     device = command(["findmnt", "-n", "-o", "SOURCE", "-T", "."]).strip().split("[", 1)[0]
     transports = []
