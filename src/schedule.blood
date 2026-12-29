@@ -1,0 +1,114 @@
+namespace ritual.schedule
+
+@derive(Copy, Eq, Show)
+pub struct Slot { ms: i64, skipped_gap: bool = false }
+
+/// Cache an entire UTC day. Local order alone is insufficient: 01:45 PDT
+/// precedes 01:15 PST. Include adjacent local dates for east/west offsets.
+pub struct CalendarCache { day: Option<i64> = .None, slots: Vec<Slot> = [] }
+
+priv fn add(mut slots: Vec<Slot>, day: i64, utc: i64, skipped: bool) {
+    if ritual.tz.floor_div(utc, 86400) == day {
+        slots.push(.{ ms: utc * 1000, skipped_gap: skipped })
+    }
+}
+
+priv fn collect_day(day: i64, job: ritual.spec.JobSpec, cron: ritual.cron.Cron, zone: time.TimeZone) -> Vec<Slot> {
+    let slots = Vec.new<Slot>()
+    for i in 0..3u64 {
+        let local_day = day + i.to_i64() - 1
+        if !cron.matches_day(local_day) { continue }
+        for h in 0..24u64 {
+            if !ritual.cron.has(cron.hours, h) { continue }
+            for m in 0..60u64 {
+                if !ritual.cron.has(cron.minutes, m) { continue }
+                let local_s = local_day * 86400 + h.to_i64() * 3600 + m.to_i64() * 60
+                match ritual.tz.resolve(zone, local_s) {
+                    .Unique(s) => add(mut slots, day, s, false),
+                    .Gap { shift_to_utc_s, .. } => add(mut slots, day, shift_to_utc_s, job.dst_gap == .Skip),
+                    .Fold { first_utc_s, second_utc_s } => {
+                        if job.dst_fold != .Second { add(mut slots, day, first_utc_s, false) }
+                        if job.dst_fold != .First { add(mut slots, day, second_utc_s, false) }
+                    }
+                }
+            }
+        }
+    }
+    // A shifted time and an actual match can share an ID. Keep the real
+    // match first; the exclusive lower bound skips any remaining ties.
+    slots.sort_by { a, b =>
+        if a.ms == b.ms { a.skipped_gap.cmp(b.skipped_gap) } else { a.ms.cmp(b.ms) }
+    }
+    slots
+}
+
+priv fn first_after(slots: Vec<Slot>, after: i64) -> Option<Slot> {
+    let lo = 0u64
+    let hi = slots.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if slots[mid].ms <= after { lo = mid + 1 } else { hi = mid }
+    }
+    slots.get_cloned(lo)
+}
+
+/// Search (after, through]. Bound impossible calendars, allowing the
+/// eight-year leap-day separation across a non-leap century.
+priv fn find(plan: ritual.spec.Plan, mut cache: CalendarCache, after: i64, through: i64) -> Option<Slot> {
+    if !plan.job.enabled || after >= through || after >= ritual.tz.LIMIT { return .None }
+    let end = std.num.min(through, ritual.tz.LIMIT)
+    match plan.pattern {
+        .Once(at) => {
+            if at > after && at <= end { return .Some(.{ ms: at }) }
+        },
+        .Interval { every, anchor } => {
+            if anchor > end { return .None }
+            if after < anchor { return .Some(.{ ms: anchor }) }
+            let delta = every - (after - anchor).to_u64() % every
+            if delta <= (end - after).to_u64() { return .Some(.{ ms: after + delta.to_i64() }) }
+        },
+        .Calendar { cron, zone } => {
+            let day = ritual.tz.floor_div(after + 1, ritual.tz.DAY_MS)
+            let last = std.num.min(day + 9 * 366, ritual.tz.floor_div(end, ritual.tz.DAY_MS))
+            while day <= last {
+                if cache.day != .Some(day) {
+                    cache.slots = collect_day(day, plan.job, cron, zone)
+                    cache.day = .Some(day)
+                }
+                if first_after(cache.slots, after) is .Some(slot) {
+                    if slot.ms <= end { return .Some(slot) }
+                    return .None
+                }
+                day += 1
+            }
+        }
+    }
+    .None
+}
+
+pub fn next(plan: ritual.spec.Plan, mut cache: CalendarCache, after: i64) -> Option<i64> {
+    let cursor = std.num.max(after, -ritual.tz.LIMIT - 1)
+    while cursor < ritual.tz.LIMIT {
+        let slot = find(plan, mut cache, cursor, ritual.tz.LIMIT)?
+        if !slot.skipped_gap { return .Some(slot.ms) }
+        cursor = slot.ms
+    }
+    .None
+}
+
+@derive(Copy, Show)
+pub struct WindowTooLarge {}
+
+/// Preserve skipped occurrences for the event trail. Refuse oversized
+/// windows explicitly, so the caller can retry with a shorter interval.
+pub fn due(plan: ritual.spec.Plan, mut cache: CalendarCache, after: i64, through: i64, limit: u64) -> Vec<Slot> fails { WindowTooLarge } {
+    let slots = Vec.new<Slot>()
+    let cursor = std.num.max(after, -ritual.tz.LIMIT - 1)
+    while cursor < through {
+        let .Some(slot) = find(plan, mut cache, cursor, through) else { break }
+        if slots.len() == limit { fail WindowTooLarge {} }
+        slots.push(slot)
+        cursor = slot.ms
+    }
+    slots
+}

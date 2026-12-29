@@ -1,0 +1,33 @@
+namespace ritual
+
+test "cli validates and simulates MemFs jobs through captured output" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        std.sys.write_text("a.json", r#"{"id":"once","revision":1,"schedule":{"type":"OneShot","at_utc_ms":100},"argv":["noop"]}"#)?
+        assert execute(["validate", "a.json"])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "valid: 1 job(s)\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert execute(["next", "a.json", "--json", "--count", "2"])? == 0
+        let predicted = std.json.decode<Report>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert predicted.events.len() == 1 && predicted.events[0].id.key() == "once@r1@100"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert execute(["simulate", "a.json", "--from", "0", "--to", "300", "--step-ms", "100", "--jump", "200:-100", "--json"])? == 0
+        let report = std.json.decode<Report>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert report.events.len() == 2 && report.events[0].outcome == .Claimed && report.events[1].outcome == .Completed
+    }
+}
+
+test "cli malformed inputs and options fail cleanly" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        std.sys.write_text("bad", r#"{"jobs":[1]}"#)?
+        assert execute(["validate", "bad", "--json"])? == 1
+        let report = std.json.decode<Report>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert !report.ok && !report.diagnostics.is_empty()
+        assert execute(["validate", "missing"])? == 1
+        assert execute(["next", "bad", "--from", "2026-02-31T00:00:00Z"])? == 2
+        assert execute(["next", "bad", "--count", "0"])? == 2
+        assert execute(["simulate", "bad", "--from", "0", "--to", "20", "--jump", "3:x"])? == 2
+        assert execute(["simulate", "bad", "--from", "0", "--to", "20", "--step-ms", "0"])? == 2
+        assert execute(["simulate", "bad", "--to", "20"])? == 2
+        assert execute(["validate", "bad", "--count", "1"])? == 2
+    }
+}

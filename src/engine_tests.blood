@@ -1,0 +1,115 @@
+namespace ritual.engine
+
+priv fn interval(name: str, policy: ritual.spec.CatchUp, overlap: ritual.spec.Overlap) -> ritual.spec.Plan {
+    .{
+        job: .{
+            id: name.clone(), revision: 3, schedule: .Interval { every_ms: 10 },
+            argv: ["unused"], catch_up: policy, overlap
+        },
+        pattern: .Interval { every: 10, anchor: 0 }
+    }
+}
+
+priv fn at(wall: i64, mono: u64) -> Tick { .{ wall_utc_ms: wall, monotonic_ms: mono } }
+
+priv fn claimed(events: Vec<ritual.Event>) -> Vec<i64> {
+    let times = Vec.new<i64>()
+    for e in events {
+        if e.outcome == .Claimed { times.push(e.id.intended_instant_utc_ms) }
+    }
+    times
+}
+
+test "engine clock service controls completion and next start" {
+    provide { std.sys.Clock.Test } {
+        let e = Engine.new([interval("a", .Skip, .Skip)], 0, 10)
+        assert claimed(e.tick(now())?) == [0]
+        std.sys.Clock.Test.advance(std.time.millis(9))
+        assert now() == at(9, 9)
+        assert e.tick(now())?.is_empty()
+        std.sys.Clock.Test.advance(std.time.millis(1))
+        assert std.sys.Clock.Test.reading() == 10000000
+        let events = e.tick(now())?
+        assert events.len() == 2 && events[0].outcome == .Completed && events[1].outcome == .Claimed
+    }
+}
+
+test "engine latest bounded skip and backward wall jumps" {
+    for policy in [ritual.spec.CatchUp.Skip, .Latest, .Bounded(2)] {
+        let e = Engine.new([interval("a", policy, .Allow)], 0, 1)
+        assert claimed(e.tick(at(0, 0))?) == [0]
+        let batch = e.tick(at(45, 1))?
+        let want: Vec<i64> = match policy { .Skip => [], .Latest => [40], .Bounded(_) => [30, 40] }
+        assert claimed(batch) == want
+        assert batch[1].outcome == .SkippedCatchUp
+        assert claimed(e.tick(at(10, 2))?).is_empty()
+        assert e.jobs[0].active.is_empty()
+        assert e.tick(at(40, 3))?.is_empty()
+        assert claimed(e.tick(at(50, 4))?) == [50]
+    }
+}
+
+test "engine overlap matrix and FIFO before new work" {
+    for overlap in [ritual.spec.Overlap.Skip, .Queue(1), .Allow] {
+        let e = Engine.new([interval("a", .Skip, overlap)], 0, 30)
+        assert claimed(e.tick(at(0, 0))?) == [0]
+        let second = e.tick(at(10, 10))?
+        let third = e.tick(at(20, 20))?
+        let fourth = e.tick(at(30, 30))?
+        match overlap {
+            .Skip => {
+                assert second[0].outcome == .SkippedOverlap
+                assert claimed(fourth) == [30]
+            },
+            .Queue(_) => {
+                assert second[0].outcome == .Queued && third[0].outcome == .DroppedQueueFull
+                assert claimed(fourth) == [10]
+                assert fourth[2].outcome == .Queued
+                assert claimed(e.tick(at(0, 60))?) == [30]
+            },
+            .Allow => {
+                assert claimed(second) == [10] && claimed(third) == [20]
+                assert e.jobs[0].active.len() == 3
+            }
+        }
+    }
+}
+
+test "engine seeded histories agree with independent interval model" (seed: u64, mut t: std.Tape) {
+    let depth = t.pick(5) + 1
+    let bound = t.pick(4) + 1
+    let a = interval("a", .Bounded(bound), .Allow)
+    let b = interval("b", .Bounded(bound), .Queue(depth))
+    let c = interval("c", .Bounded(bound), .Skip)
+    let duration = t.pick(50) + 1
+    let e = Engine.new([a.clone(), b.clone(), c.clone()], 0, duration)
+    let reversed = Engine.new([c, b, a], 0, duration)
+    let started = Set.new<ritual.OccurrenceId>()
+    let wall = 0i64
+    let mono = 0u64
+    let next_index = 0i64
+    for i in 0..50u64 {
+        if i > 0 { wall += t.pick(130).to_i64() - 45 }
+        mono += t.pick(20)
+        let events = e.tick(at(wall, mono))?
+        assert reversed.tick(at(wall, mono))? == events
+        let expected = Vec.new<i64>()
+        while next_index * 10 <= wall {
+            if next_index + bound.to_i64() > wall / 10 { expected.push(next_index * 10) }
+            next_index += 1
+        }
+        let actual = Vec.new<i64>()
+        for event in events {
+            if event.outcome == .Claimed {
+                assert started.insert(event.id.clone())
+                if event.id.job_id == "a" { actual.push(event.id.intended_instant_utc_ms) }
+            }
+        }
+        assert actual == expected && actual.len() <= bound
+        assert e.jobs[1].queue.len() <= depth && e.jobs[1].active.len() <= 1
+        assert e.jobs[2].active.len() <= 1
+        if i == 0 {
+            assert events[0].id.job_id == "a" && events[1].id.job_id == "b" && events[2].id.job_id == "c"
+        }
+    }
+}

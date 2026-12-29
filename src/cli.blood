@@ -1,0 +1,121 @@
+namespace ritual.cli
+
+pub const HELP: str = r#"Blood Ritual 0.1.0 — plan jobs without executing commands
+ritual validate <spec.json> [--json]
+ritual next <spec.json> [--from TIME] [--count N] [--json]
+ritual simulate <spec.json> --from TIME --to TIME [--step-ms N]
+    [--jump at_ms:delta_ms] [--run-duration-ms N] [--json]
+TIME: RFC3339 or signed epoch milliseconds. next excludes TIME (default: now),
+count per job (default: 1). simulate includes both endpoints, steps by 1000 ms,
+and jumps once at an absolute epoch millisecond on the original timeline.
+"#
+
+@derive(Copy)
+pub struct Jump { at: i64, delta: i64 }
+
+pub struct Options {
+    command: str
+    file: str
+    from_ms: i64 = 0
+    to_ms: i64 = 0
+    count: u64 = 1
+    step: i64 = 1000
+    duration: u64 = 0
+    jump: Option<Jump> = .None
+}
+
+priv fn error(field: str, message: str) -> ritual.spec.Diagnostic {
+    .{ field: field.clone(), message: message.clone() }
+}
+
+priv fn jump_arg(text: str) -> Option<Jump> {
+    let parts = text.split(":")
+    if parts.len() != 2 { return .None }
+    .Some(.{ at: std.num.parse_i64(parts[0]) ?? return .None, delta: std.num.parse_i64(parts[1]) ?? return .None })
+}
+
+pub fn parse(args: Vec<str>) -> Options needs { std.sys.Clock } fails { ritual.spec.Diagnostic } {
+    if args.len() < 2 || args[1].starts_with("--") { fail error("usage", "expected command and file; see --help") }
+    let opts = Options { command: args[0].clone(), file: args[1].clone() }
+    let sim = opts.command == "simulate"
+    let next = opts.command == "next"
+    if !sim && !next && opts.command != "validate" { fail error("usage", "unknown command; see --help") }
+    let seen = Set.new<str>()
+    let i = 2u64
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        if !seen.insert(flag.clone()) { fail error(flag, "duplicate option") }
+        if flag == "--json" { continue }
+        if i == args.len() { fail error(flag, "missing option value") }
+        let value = args[i]
+        i += 1
+        let invalid = error(flag, "invalid option value")
+        match flag {
+            "--from" if sim || next => { opts.from_ms = ritual.tz.parse(value) ?? fail invalid },
+            "--to" if sim => { opts.to_ms = ritual.tz.parse(value) ?? fail invalid },
+            "--count" if next => {
+                opts.count = std.num.parse_u64(value) ?? fail invalid
+                if opts.count == 0 || opts.count > 100000 { fail error(flag, "expected 1..100000") }
+            },
+            "--step-ms" if sim => {
+                opts.step = std.num.parse_i64(value) ?? fail invalid
+                if opts.step <= 0 { fail error(flag, "expected positive step") }
+            },
+            "--run-duration-ms" if sim => { opts.duration = std.num.parse_u64(value) ?? fail invalid },
+            "--jump" if sim => { opts.jump = .Some(jump_arg(value) ?? fail invalid) },
+            _ => fail error(flag, "unexpected option")
+        }
+    }
+    if next && !seen.contains("--from") { opts.from_ms = ritual.engine.now().wall_utc_ms }
+    if sim {
+        if !seen.contains("--from") || !seen.contains("--to") || opts.to_ms < opts.from_ms {
+            fail error("simulate", "require --from and --to in ascending order")
+        }
+        if (opts.to_ms - opts.from_ms) / opts.step > 1000000 {
+            fail error("--step-ms", "over one million steps; use a larger step")
+        }
+        if opts.jump is .Some(j) {
+            if j.at < opts.from_ms || j.at > opts.to_ms || j.delta < -ritual.tz.LIMIT - j.at || j.delta > ritual.tz.LIMIT - opts.to_ms {
+                fail error("--jump", "jump outside simulation or timestamp range")
+            }
+        }
+    }
+    opts
+}
+
+pub fn predict(opts: Options, plans: Vec<ritual.spec.Plan>) -> Vec<ritual.Event> fails { ritual.schedule.WindowTooLarge } {
+    let events = Vec.new<ritual.Event>()
+    for plan in plans {
+        let cache = ritual.schedule.CalendarCache {}
+        let cursor = opts.from_ms
+        for _ in 0..opts.count {
+            let .Some(ms) = ritual.schedule.next(plan, mut cache, cursor) else { break }
+            if events.len() == 100000 { fail ritual.schedule.WindowTooLarge {} }
+            events.push(.{ id: ritual.identity(plan.job, ms), outcome: .Scheduled, wall_utc_ms: opts.from_ms, monotonic_ms: 0 })
+            cursor = ms
+        }
+    }
+    events.sort_by { a, b => ritual.compare(a, b) }
+    events
+}
+
+pub fn simulate(opts: Options, move plans: Vec<ritual.spec.Plan>) -> Vec<ritual.Event> fails { ritual.schedule.WindowTooLarge } {
+    let engine = ritual.engine.Engine.new(move plans, opts.from_ms, opts.duration)
+    let base = opts.from_ms
+    let events = Vec.new<ritual.Event>()
+    while base <= opts.to_ms {
+        let wall = base
+        let next = std.num.min(base.saturating_add(opts.step), opts.to_ms)
+        if opts.jump is .Some(jump) {
+            if base >= jump.at { wall += jump.delta }
+            else if jump.at < next { next = jump.at }
+        }
+        let batch = engine.tick(.{ wall_utc_ms: wall, monotonic_ms: (base - opts.from_ms).to_u64() })?
+        if events.len() + batch.len() > 100000 { fail ritual.schedule.WindowTooLarge {} }
+        events.append_move(move batch)
+        if base == opts.to_ms { break }
+        base = next
+    }
+    events
+}

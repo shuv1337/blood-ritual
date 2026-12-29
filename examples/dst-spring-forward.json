@@ -1,0 +1,9 @@
+{
+  "id": "morning",
+  "revision": 1,
+  "schedule": { "type": "Cron", "expression": "30 2 * * *" },
+  "timezone": "America/Los_Angeles",
+  "dst_gap": "ShiftForward",
+  "argv": ["echo", "morning"],
+  "catch_up": "Latest"
+}
