@@ -40,8 +40,8 @@ def wait(proc, predicate):
         assert proc.poll() is None and time.monotonic() < end
         time.sleep(.01)
 
-def daemon(state, *extra):
-    return [binary, "daemon", "spec.json", "--tick-ms", "20", "--state-dir", str(state), "--json", *extra]
+def daemon(state, *extra, tick=20):
+    return [binary, "daemon", "spec.json", "--tick-ms", str(tick), "--state-dir", str(state), "--json", *extra]
 
 for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
     state = Path(sig.name)
@@ -134,6 +134,19 @@ rows = query("slots")
 assert [r["job_id"] for r in rows] == ["later", "occupy"]
 assert rows[0]["started_utc_ms"] >= rows[1]["finished_utc_ms"]
 print("bundle cap 1, deferred work and misfire grace")
+
+# The first periodic tick is more than half a second after these deadlines.
+due = time.time_ns() // 1_000_000 + 400
+write(dict(jobs=[
+    dict(once("deadline-once", ["/bin/true"]), schedule=dict(type="OneShot", at_utc_ms=due)),
+    dict(fast, schedule=dict(type="Interval", every_ms=5000, anchor_utc_ms=due)),
+]))
+subprocess.check_output(daemon("deadline", "--for-ms", "1050", tick=1600), timeout=3)
+rows = query("deadline")
+assert len(rows) == 2 and {r["job_id"] for r in rows} == {"fast", "deadline-once"}
+assert all(r["state"] == "Succeeded" and r["intended_utc_ms"] == due
+           and 0 <= r["started_utc_ms"] - due < 500 for r in rows), rows
+print("one-shot and interval dispatch before the periodic tick")
 
 # Check precedence by exit status. Try to leak both values through both
 # streams, including a malformed file and a failed spawn.

@@ -71,12 +71,26 @@ priv fn candidates(plan: ritual.spec.Plan, mut cache: ritual.schedule.CalendarCa
     ritual.schedule.due(plan, mut cache, after, through, count)?
 }
 
+priv const NO_DEADLINE: i64 = ritual.tz.LIMIT + 1
+priv const UNARMED: i64 = -NO_DEADLINE
+
 priv struct Cursor {
     key: str
     through: i64
+    next_due: i64 = UNARMED
     cache: ritual.schedule.CalendarCache = .{}
     queue: std.VecDeque<i64> = std.VecDeque.new<i64>()
     deferred: bool = false
+}
+
+priv fn deadline(plan: ritual.spec.Plan, mut c: Cursor) -> i64 {
+    // A saturated cursor resumes on retirement or a regular tick.
+    // Arming it at an already-due instant would busy-loop.
+    if !plan.job.enabled || c.deferred { return NO_DEADLINE }
+    if c.next_due <= c.through {
+        c.next_due = ritual.schedule.next(plan, mut c.cache, c.through) ?? NO_DEADLINE
+    }
+    c.next_due
 }
 
 priv fn register(mut s: ritual.store.Store, plans: Vec<ritual.spec.Plan>, mut old: Vec<Cursor>) -> Vec<Cursor>
@@ -210,6 +224,7 @@ pub fn serve(mut s: ritual.store.Store, move config: ritual.Config, opts: ritual
     defer cleanup(move active)
     s.maintain(opts.retain_attempts)?
     let next = ritual.engine.now().monotonic_ms
+    let due = NO_DEADLINE
     let until = if opts.for_ms == 0 { std.u64.MAX } else { next.saturating_add(opts.for_ms) }
     let grace = ritual.engine.GraceMs(opts.tick_ms.to_i64())
     let empty = Vec.new<Cursor>()
@@ -218,14 +233,14 @@ pub fn serve(mut s: ritual.store.Store, move config: ritual.Config, opts: ritual
     let signal = std.sys.Signals.try_recv(watcher)?
     let stop = false
     loop {
-        let now = ritual.engine.now().monotonic_ms
-        if now >= until || signal == .Some(.Int) || signal == .Some(.Term) { stop = true }
+        let now = ritual.engine.now()
+        if now.monotonic_ms >= until || signal == .Some(.Int) || signal == .Some(.Term) { stop = true }
         if !stop && signal == .Some(.Hup) {
             match try ritual.read_plans(opts) {
                 .Ok(fresh) => {
                     cursors = register(mut s, fresh.plans, mut cursors)?
                     config = fresh.clone()
-                    next = now
+                    next = now.monotonic_ms
                     first = 0
                 },
                 .Err(_) => std.sys.Stdio.eprintln(r#"{"event":"reload","ok":false,"reason":"unreadable or invalid spec"}"#)
@@ -234,24 +249,35 @@ pub fn serve(mut s: ritual.store.Store, move config: ritual.Config, opts: ritual
         let freed = retire(mut s, mut active, stop)?
         if freed { s.maintain(opts.retain_attempts)? }
         if stop && active.is_empty() { break }
-        if !stop && (now >= next || freed) {
-            let tick = now >= next
+        let tick = now.monotonic_ms >= next
+        let scheduled = now.wall_utc_ms >= due
+        if !stop && (tick || scheduled || freed) {
+            let next_due = NO_DEADLINE
             let base = first
             let control = Control { until }
             for n in 0..cursors.len() {
                 let i = (base + n) % cursors.len()
+                let plan = config.plans[i]
                 let before = active.len()
-                scan(mut s, mut active, mut cursors[i], config.plans[i], config.capacity, grace, tick, watcher, mut control)?
+                scan(mut s, mut active, mut cursors[i], plan, config.capacity, grace, tick || scheduled, watcher, mut control)?
                 if before < config.capacity && active.len() == config.capacity { first = (i + 1) % cursors.len() }
                 signal = control.signal
                 if signal.is_none() { signal = std.sys.Signals.try_recv(watcher)? }
                 if signal.is_some() { break }
+                next_due = std.num.min(next_due, deadline(plan, mut cursors[i]))
             }
             if signal.is_some() { continue }
+            due = next_due
             s.maintain(opts.retain_attempts)?
-            if tick { next += ((now - next) / opts.tick_ms + 1) * opts.tick_ms }
+            // A deadline scan also checks for clock changes. Start the next
+            // periodic wait here so we don't wake again on the old tick grid.
+            if tick || scheduled { next = now.monotonic_ms + opts.tick_ms }
         }
-        let wait = if stop { 2u64 } else { std.num.min(next, until).saturating_sub(ritual.engine.now().monotonic_ms) }
+        let before_wait = ritual.engine.now()
+        let tick_wait = std.num.min(next, until).saturating_sub(before_wait.monotonic_ms)
+        // Recheck wall time on every regular tick, including after a clock jump.
+        let due_wait = std.num.max(0i64, due - before_wait.wall_utc_ms).to_u64()
+        let wait = if stop { 2u64 } else { std.num.min(tick_wait, due_wait) }
         let ms = if active.is_empty() { wait } else { std.num.min(wait, 2) }
         signal = std.sys.Signals.wait(watcher, .Some(ms * 1000000))?
     }
