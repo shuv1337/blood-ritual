@@ -108,7 +108,6 @@ priv fn durable(opts: ritual.cli.Options, move config: Config, json: bool) -> (s
                 let now = ritual.engine.now().wall_utc_ms
                 let a = ritual.runner.run(mut s, watcher, mut stop, std.u64.MAX, p.job, now)?
                     ?? fail std.sys.io(.Exists, "occurrence already claimed")
-                s.maintain(opts.retain_attempts)?
                 let text = if json { "${std.json.encode(a)}\n" } else { attempt_text(a) }
                 return (text, if a.state == .Succeeded { 0u8 } else { 1u8 })
             }

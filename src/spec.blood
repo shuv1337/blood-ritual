@@ -133,7 +133,7 @@ pub fn validate(bundle: JobBundle, mut errors: Vec<Diagnostic>) -> Vec<Plan> nee
             }
         }
         let values = Map.new<str, str>()
-        overlay(job, mut values) catch { d => errors.push(move d) }
+        overlay(job, mut values) catch { d => issue(mut errors, job, d.field, d.message) }
         if job.timeout_ms == 0 { issue(mut errors, job, "timeout_ms", "must be positive") }
         if job.catch_up is .Bounded(0) { issue(mut errors, job, "catch_up.max_runs", "must be positive") }
         if job.overlap is .Queue(0) { issue(mut errors, job, "overlap.max_depth", "must be positive") }

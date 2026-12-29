@@ -90,6 +90,16 @@ test "runner monotonic timeout sends TERM then escalates to KILL" {
     }
 }
 
+test "runner rejects unsafe group IDs and signals before invoking kill" {
+    provide { std.sys.Process.Test } {
+        for (pid, sig) in [(0u32, 15i32), (1u32, 15i32), (2147483648u32, 9i32), (2u32, 0i32)] {
+            let result = try send(pid, sig)
+            let .Err(e) = result else { assert false; return }
+            assert e.kind == std.sys.io_of(std.os.EINVAL, "signal child").kind
+        }
+    }
+}
+
 test "runner reports permission denial and still supervises, other signal errors fail" {
     assert !signal_error(std.os.EPERM)?
     assert signal_error(std.os.ESRCH)?

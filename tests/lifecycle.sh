@@ -162,14 +162,17 @@ for argv in (job["argv"], ["/missing-test-program"]):
 Path("link.env").symlink_to(private)
 os.mkfifo("fifo.env")
 for name, content, mode in [("loose", "A=file-one", 0o644), ("bad", "A=x\nmalformed-value", 0o600),
+                            ("exec", "A=file-one", 0o700), ("sgid", "A=file-one", 0o2600), ("suid", "A=file-one", 0o4600),
                             ("nul", "A=file-one\0", 0o600), ("big", "A=" + "x"*65535, 0o600)]:
     Path(name).write_text(content)
     Path(name).chmod(mode)
-for path in ["loose", "bad", "nul", "big", "link.env", "fifo.env", ".", "/dev/null", "missing.env"]:
-    write(dict(job, env_file=path))
+for path in ["exec", "sgid", "suid", "loose", "bad", "nul", "big", "link.env", "fifo.env", ".", "/dev/null", "missing.env"]:
+    write(dict(jobs=[fast, dict(job, env_file=path)]))
     result = subprocess.run([binary, "validate", "spec.json", "--json"], capture_output=True, timeout=2)
     clean(result.stdout + result.stderr)
-    assert result.returncode == 1 and json.loads(result.stdout)["diagnostics"][0]["field"] == "env_file", path
+    assert result.returncode == 1, path
+    diagnostic, = json.loads(result.stdout)["diagnostics"]
+    assert diagnostic["field"] == "env_file" and diagnostic["job_id"] == job["id"], path
 print("environment precedence, private files, invalid inputs and output suppression")
 
 # Wait for committed state and observable effects before delivering signals.
@@ -214,6 +217,12 @@ def history():
                    intended_utc_ms=i, state="Claimed")
         yield {"Transition": {"0": row}}
         yield {"Transition": {"0": dict(row, state="Succeeded", exit_code=0, finished_utc_ms=i+1)}}
+
+seed("manual", history())
+write(fast)
+subprocess.check_output([binary, "run", "spec.json", "--job", "fast", "--state-dir", "manual"], timeout=10)
+assert query("manual", "status")["counts"]["Succeeded"] == 10011
+print("manual run preserved all 10010 prior attempts")
 
 before = seed("history", history())
 write(dict(fast, enabled=False))

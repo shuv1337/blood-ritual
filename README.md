@@ -8,7 +8,7 @@
 Try `next` to see both 1:30 a.m. runs when the clocks fall back.
 
 <img alt="Blood 0.0.26" src="https://img.shields.io/badge/Blood-0.0.26-c4281c?style=flat-square&amp;labelColor=1a0506"> <img alt="Pure Blood · Zero FFI" src="https://img.shields.io/badge/Pure%20Blood-Zero%20FFI-c4281c?style=flat-square&amp;labelColor=1a0506"> <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-c4281c?style=flat-square&amp;labelColor=1a0506"></a><br>
-<img alt="47 tests" src="https://img.shields.io/badge/tests-47-c4281c?style=flat-square&amp;labelColor=1a0506"> <img alt="Release binary: 1,018,992 bytes" src="https://img.shields.io/badge/release-1%2C018%2C992%20bytes-c4281c?style=flat-square&amp;labelColor=1a0506">
+<img alt="48 tests" src="https://img.shields.io/badge/tests-48-c4281c?style=flat-square&amp;labelColor=1a0506"> <img alt="Release binary: 1,019,184 bytes" src="https://img.shields.io/badge/release-1%2C019%2C184%20bytes-c4281c?style=flat-square&amp;labelColor=1a0506">
 
 [What you get](#what-you-get) · [Numbers](#numbers) · [Try it](#try-it) · [Architecture](#architecture) · [Trust boundaries](#contracts--trust-boundaries) · [What works](#what-works) · [Limits](#what-doesnt-yet)
 
@@ -199,7 +199,7 @@ Only the two writer commands can reach the child process.
 
 | Today | Evidence |
 |---|---|
-| One host, one user, isolated Linux x86-64 runs | 47 Blood tests and a release build |
+| One host, one user, isolated Linux x86-64 runs | 48 Blood tests and a release build |
 | Cron, intervals, one-shots and clock changes | [Calendar cases](src/schedule_tests.blood), [simulation properties](src/engine_tests.blood) and [dispatch regressions](src/dispatch_tests.blood) |
 | Private state and inspection during execution | [Store tests](src/store_tests.blood) and [process lifecycle](tests/lifecycle.sh) |
 | Signal-aware shutdown and restart | SIGINT and SIGTERM recorded `Cancelled`; SIGKILL recovered as `Unknown`. No replay in any case. |
