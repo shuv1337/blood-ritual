@@ -45,14 +45,16 @@ if Path.cwd().parent != Path("/mnt/data/tmp") or not Path.cwd().name.startswith(
 load_samples = []
 
 
-def gate():
+def gate(record=True):
     load = os.getloadavg()[0]
     if load >= MAX_LOAD:
         print("Waiting for one-minute load < 4.8", file=sys.stderr, flush=True)
         while load >= MAX_LOAD:
             time.sleep(10)
             load = os.getloadavg()[0]
-    load_samples.append(load)
+    if record:
+        load_samples.append(load)
+    return load
 
 
 def command(argv):
@@ -491,7 +493,7 @@ def metadata():
 
 
 def main():
-    gate()
+    preflight_load = gate(record=False)
     host = metadata()
     job = dict(id="calendar", argv=["/bin/true"], revision=1, timezone="America/Los_Angeles",
                schedule=dict(type="Cron", expression="30 1-2 * JAN-DEC/1 *"), dst_gap="Skip", dst_fold="Both")
@@ -542,7 +544,7 @@ def main():
     if NODE:
         sizes["node"] = footprint(NODE)
     results["footprint"] = sizes
-    host.update(first_window_load=load_samples[0], highest_window_load=max(load_samples),
+    host.update(preflight_load=preflight_load, highest_window_load=max(load_samples),
                 timing_windows=len(load_samples))
     print(json.dumps(results, indent=2))
 

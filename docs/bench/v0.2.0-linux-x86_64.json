@@ -22,9 +22,9 @@
     "cache": "warm filesystem; new process per CLI sample",
     "fixed_tick_base": "948970d6bdb35721ca8c5e7356d98655932afca5",
     "v010_base": "53d3f4e855cb176abb171a8a0e6a92333a1a4940",
-    "first_window_load": 4.357421875,
+    "preflight_load": 4.357421875,
     "highest_window_load": 4.7802734375,
-    "timing_windows": 446
+    "timing_windows": 445
   },
   "workload": {
     "validation_job": {

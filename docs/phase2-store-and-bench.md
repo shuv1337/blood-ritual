@@ -68,7 +68,7 @@ There are 21 independent launches per CLI measurement and 11 per recovery measur
 
 ## v0.2.0 measurements
 
-2026-12-29, 14:32 PST · AMD Ryzen 9 9900X · Linux `7.3.11-2-omarchy` x86-64 · ext4 on NVMe · tzdata 2026f · Blood 0.0.26 · Python 3.14.10 · Node v26.15.1. One-minute load was 4.357 at the first window and at most 4.780 at the start of any of 446 timed windows. [Raw samples and artifact hashes](bench/v0.2.0-linux-x86_64.json).
+2026-12-29, 14:32 PST · AMD Ryzen 9 9900X · Linux `7.3.11-2-omarchy` x86-64 · ext4 on NVMe · tzdata 2026f · Blood 0.0.26 · Python 3.14.10 · Node v26.15.1. One-minute load was 4.357 at preflight and at most 4.780 at the start of any of 445 timed windows. [Raw samples and artifact hashes](bench/v0.2.0-linux-x86_64.json).
 
 | Elapsed ms (median / p95) | Ritual | Python | Node |
 | --- | ---: | ---: | ---: |
