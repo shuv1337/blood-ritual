@@ -22,9 +22,40 @@ Cron accepts lists, ranges, steps, English three-letter names, `@hourly`, `@dail
 | `"Latest"` | The newest real match, regardless of lateness. |
 | `{"Bounded":{"max_runs":2}}` | The newest two real matches in chronological order, regardless of lateness. The daemon caps this at 100,000 per job per tick. |
 
-The daemon runs jobs one at a time. If a slow job delays a `Skip` run past its grace period, the daemon drops that run. The schedule watermark advances, but the journal has no attempt for that run. Raise `misfire_grace_ms` or set `"catch_up": "Latest"` to run the newest match regardless of delay.
+## Dispatch and reload
+
+Set `max_concurrent` on a bundle, e.g. `{"max_concurrent":4,"jobs":[...]}`. The daemon defaults to eight slots. `--max-concurrent N` overrides the bundle, including after reload. Both accept positive integers. Concurrent jobs share one store writer. Each child has its own monotonic timeout and shutdown grace.
+
+`overlap` applies per job ID, including a previous revision still running:
+
+- `"Skip"` (default) discards a new match while that job runs.
+- `{"Queue":{"max_depth":2}}` holds two waiting matches. Further arrivals are dropped. The oldest accepted match starts when the job and a global slot are free, even between ticks. Its grace was checked at admission.
+- `"Allow"` runs multiple attempts up to the global limit.
+
+With all slots occupied, eligible work waits behind its schedule cursor. Catch-up and grace apply again when capacity returns. A `Skip` match can expire. Skips and queue overflow create no attempts. Queue contents are in memory; the durable watermark remains behind unclaimed work, so a restart re-evaluates it under `catch_up`.
 
 The foreground daemon defaults to 1,000 ms ticks. New repeating jobs start at registration. Past one-shots follow `catch_up`. A positive `--for-ms` sets a deadline. Without it, send SIGINT or SIGTERM to stop. A deadline can expire while the runner waits for a child to exit.
+
+Send SIGHUP to the daemon after replacing the spec. Ritual validates the whole file, including private environment files, before applying it. An unreadable or invalid replacement emits a JSON `reload` error on stderr and leaves the previous plan in use. A valid replacement takes effect immediately. Running jobs keep their original deadlines and finish even if removed. An enabled job with the same ID and revision keeps its cursor and waiting FIFO; queued attempts use the updated command. Increment `revision` to change schedules. Lowering the cap pauses new launches until capacity returns.
+
+## Supply environment variables
+
+```json
+{
+  "id": "report", "revision": 1,
+  "schedule": {"type": "Interval", "every_ms": 60000},
+  "argv": ["/usr/bin/true"],
+  "env_allowlist": ["LANG"],
+  "env_file": ["common.env", "report.env"],
+  "env": {"MALLOC_ARENA_MAX": "2"}
+}
+```
+
+Ritual starts with an empty environment. It copies named host variables, applies files in order (a single string also works), then applies `env`. Later values replace earlier ones. Static keys must be nonempty and contain no `=` or NUL. Values cannot contain NUL. Relative paths resolve from Ritual's working directory, before changing to the child's `cwd`.
+
+Use regular UTF-8 files up to 64 KiB each with private permissions (`0600` or `0400`). No group or world access, final symlinks or special files. Each line is `NAME=value` with a shell-style identifier. Blank lines and whole-line `#` comments are ignored. `export ` is optional, outer whitespace is trimmed, and matching single or double quotes are removed. Additional `=` signs belong to the value. No expansion, escape processing or shell evaluation occurs.
+
+`validate` checks these files. Every dispatch opens and validates them again; rotate by replacing the private file. A bad file at dispatch records `Failed` without spawning. Only a reason category and, for syntax errors, line number appear. A job with nonempty `env` or `env_file` suppresses both child output previews, including on manual runs. Keep secrets out of command lines, allowlist-only job output and the spec itself.
 
 ## Inspect a plan
 
@@ -37,6 +68,8 @@ The foreground daemon defaults to 1,000 ms ticks. New repeating jobs start at re
 ## Inspect a store
 
 `status` reports the writer probe, counts and revision-specific watermarks. `logs` lists newest claims first, optionally filtered by `--job`. The default `--limit` is 20; accepted values are 1–1,000.
+
+Counts describe retained attempts. By default Ritual compacts above 6,000 terminal attempts to the newest 5,000 by claim ID. `daemon --retain-attempts N` sets a positive target with the same 1,000-attempt slack. Every watermark and every `Claimed`, `Running` and `Unknown` survives rotation. IDs can have gaps. Back up the entire stopped store, including `commit` and whichever journal generation it selects.
 
 | Symptom | Action |
 |---|---|

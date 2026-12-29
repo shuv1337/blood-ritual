@@ -1,0 +1,126 @@
+namespace ritual.store
+
+// V1 uses generation zero. In V2 a single atomic commit chooses BOTH the
+// immutable packed prefix and the committed suffix of one journal inode.
+@derive(Copy, std.Json)
+priv struct Base { generation: u64 = 0, size: u64 = 0, crc: u32 = 0 }
+
+@derive(std.Json)
+priv struct Marker { base: Base, tip: str }
+
+// Positional codec: bump the envelope version if fields/variants change.
+@derive(bind.Pack)
+priv struct Snapshot {
+    generation: u64
+    watermarks: Map<str, i64>
+    attempts: Vec<Attempt>
+}
+
+priv fn journal(dir: str, generation: u64) -> str {
+    if generation % 2 == 0 { "$dir/journal" } else { "$dir/journal.next" }
+}
+
+priv fn publish(dir: str, base: Base, tip: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if base.generation == 0 { std.sys.write_text("$dir/commit", tip)?; return }
+    let body = std.json.encode(Marker { base, tip: tip.clone() })
+    std.sys.write_text("$dir/commit", "ritual-v2\t${std.hash.crc32(body)}\t$body\n")?
+}
+
+priv fn marker(dir: str) -> Marker needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow("$dir/commit", std.sys.MAX_FILE_LEN)?
+    let text = std.bytes.Bytes.into_str(move raw) ?? fail invalid()
+    if !text.starts_with("ritual-v2\t") { return .{ base: .{}, tip: move text } }
+    if !text.ends_with("\n") { fail invalid() }
+    let line = text[0..text.len()-1].clone()
+    let fields = line.split("\t")
+    if fields.len() != 3 || fields[1] != "${std.hash.crc32(fields[2])}" { fail invalid() }
+    let m = std.json.decode<Marker>(fields[2]) ?? fail invalid()
+    if m.base.generation == 0 || m.base.size == 0 { fail invalid() }
+    m
+}
+
+// A reader can race the rotation. Pin the descriptor, then confirm that
+// the same generation was current across open. Appends don't require retry.
+priv fn pinned(dir: str, writer: bool) -> (std.os.Fd, Marker) needs { std.sys.Fs } fails { std.sys.IoError } {
+    loop {
+        let m = marker(dir)?
+        let path = journal(dir, m.base.generation)
+        let fd = std.sys.Fs.open(path, if writer { .ReadWriteNoFollow } else { .ReadNonBlockNoFollow }) catch {
+            e => {
+                if !writer && e.kind == .NotFound && marker(dir)?.base.generation != m.base.generation { continue }
+                fail e
+            }
+        }
+        errdefer std.sys.Fs.close_quiet(move fd)
+        if writer || marker(dir)?.base.generation == m.base.generation { return (move fd, move m) }
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+priv fn install(mut s: Store, move snapshot: Snapshot) fails { std.sys.IoError } {
+    let Snapshot { attempts, watermarks, generation } = move snapshot
+    if generation != s.base.generation { fail invalid() }
+    s.keys = Set.new<str>()
+    s.terminal = 0
+    let last = 0u64
+    for a in attempts {
+        if a.attempt_id <= last || !s.keys.insert(a.occurrence_id.clone()) { fail invalid() }
+        if terminal(a.state) { s.terminal += 1 }
+        last = a.attempt_id
+    }
+    s.attempts = move attempts
+    s.watermarks = move watermarks
+}
+
+priv fn unpack_snapshot(data: [u8], mut r: bind.Reader) -> Snapshot fails { std.Malformed } {
+    let snapshot: Snapshot = bind.Pack.unpack(data, mut r)?
+    bind.finished(data, r)?
+    snapshot
+}
+
+priv fn restore(mut s: Store, data: [u8]) fails { std.sys.IoError } {
+    if std.hash.crc32(data) != s.base.crc { fail invalid() }
+    let r = bind.reader_with_limit(data, s.base.size) ?? fail invalid()
+    let snapshot = unpack_snapshot(data, mut r) ?? fail invalid()
+    install(mut s, move snapshot)?
+}
+
+priv fn stage(dir: str, generation: u64, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let temp = "$dir/.journal.blood-tmp-snapshot"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .ReadWriteCreateNoFollow, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, 0)?
+    let _ = std.sys.Fs.write_at(fd, 0, data)?
+    std.sys.Fs.sync(fd, .Stable)?
+    std.sys.Fs.rename(temp, journal(dir, generation))?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+}
+
+pub fn Store.compact(mut s: Store, retain_attempts: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !s.writer { fail std.sys.io(.Denied, "read-only snapshot") }
+    if retain_attempts == 0 { fail std.sys.io(.Invalid, "retention must be positive") }
+    let skip = s.terminal.saturating_sub(retain_attempts)
+    let rows = Vec.new<Attempt>()
+    for a in s.attempts {
+        if skip > 0 && terminal(a.state) { skip -= 1; continue }
+        rows.push(a.clone())
+    }
+    let generation = s.base.generation + 1
+    let snapshot = Snapshot { generation, attempts: move rows, watermarks: s.watermarks.clone() }
+    let bytes = std.buf.new<u8>()
+    snapshot.pack(mut bytes)
+    let base = Base { generation, size: bytes.view_of().len(), crc: std.hash.crc32(bytes.view_of()) }
+    stage(s.dir, generation, bytes.view_of())?
+    publish(s.dir, base, "")?
+    // Only now may the previous generation disappear. A crash before
+    // removal just leaves an inactive inode for the next rotation.
+    let previous = journal(s.dir, s.base.generation)
+    s.base = base
+    s.end = base.size
+    install(mut s, move snapshot)?
+    std.sys.Fs.remove(previous)?
+}
+
+pub fn Store.maintain(mut s: Store, retain: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.terminal > retain.saturating_add(1000) { s.compact(retain)? }
+}

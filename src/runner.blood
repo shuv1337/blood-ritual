@@ -32,13 +32,16 @@ priv fn preview(move text: str, mut truncated: bool) -> str {
     text[0..n].clone()
 }
 
-priv fn command(job: ritual.spec.JobSpec) -> std.sys.Command needs { std.sys.Env } {
+priv fn command(job: ritual.spec.JobSpec) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } fails { ritual.spec.Diagnostic } {
     let cmd = std.sys.argv_command(job.argv)
     if job.cwd is .Some(path) { std.sys.in_dir(mut cmd, path) }
-    let env = Vec.new<str>()
+    let values = Map.new<str, str>()
     for name in job.env_allowlist {
-        if std.sys.Env.var(name) is .Some(value) { env.push("$name=$value") }
+        if std.sys.Env.var(name) is .Some(value) { values.insert(name.clone(), move value) }
     }
+    ritual.spec.overlay(job, mut values)?
+    let env = Vec.new<str>()
+    for (name, value) in values.entries() { env.push("$name=$value") }
     cmd.env = .Some(move env)
     cmd
 }
@@ -51,89 +54,145 @@ priv fn signal_error(code: i32) -> bool fails { std.sys.IoError } {
     fail std.sys.io_of(code, "signal child")
 }
 
+// Blood 0.0.26 Process.kill accepts only positive PIDs. Use the system
+// utility for the group, falling back to the leader and IoChild.abort.
 priv fn send(pid: u32, sig: i32) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
-    std.sys.Process.kill(pid.to_u64(), sig) catch {
-        e => return signal_error(e.code)?
+    if pid <= 1 || pid.to_u64() > std.sys.PID_MAX || sig <= 0 {
+        fail std.sys.io_of(std.os.EINVAL, "signal child")
     }
+    let cmd = std.sys.argv_command(["/bin/kill", "-$sig", "--", "-$pid"])
+    cmd.env = .Some([])
+    if (try std.sys.Process.run_status(cmd)) is .Ok(result) {
+        if result.status is .Code(0) { return true }
+    }
+    std.sys.Process.kill(pid.to_u64(), sig) catch { e => return signal_error(e.code)? }
     true
 }
 
-priv fn supervise(mut child: std.sys.IoChild, watcher: std.sys.SignalWatcher, mut stop: bool,
-                  deadline: u64, until: u64, kill_grace_ms: u64, mut a: ritual.store.Attempt)
-    needs { std.sys.Process, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError } {
-    let out = Capture {}
-    let err = Capture {}
-    let scratch = std.bytes.Bytes.new()
-    let escalate = std.u64.MAX
-    let diagnostic = ""
-    loop {
-        let exit = child.try_wait()?
-        let progress = drain(mut child, mut out, mut scratch, false)?
-        let more = drain(mut child, mut err, mut scratch, true)?
-        if exit is .Some(status) {
-            // The leader is reaped. Do not wait for an inherited pipe to
-            // close; only the bounded preview still matters.
-            while !out.truncated && drain(mut child, mut out, mut scratch, false)? {}
-            while !err.truncated && drain(mut child, mut err, mut scratch, true)? {}
-            match status {
-                .Code(code) => { a.exit_code = .Some(code) },
-                .Signal(number) => { a.signal = .Some(number) },
-                .Unknown => { a.state = .Unknown }
-            }
-            if a.state == .Running {
-                a.state = if a.exit_code == .Some(0) { .Succeeded } else { .Failed }
-            }
-            break
-        }
-        let now = ritual.engine.now().monotonic_ms
-        if now >= until || std.sys.Signals.try_recv(watcher)?.is_some() { stop = true }
-        if a.state == .Running && (stop || now >= deadline) {
-            a.state = if stop { .Cancelled } else { .TimedOut }
-            if !send(child.pid(), std.os.SIGTERM)? { diagnostic.push("SIGTERM denied (EPERM)\n") }
-            escalate = now.saturating_add(kill_grace_ms)
-        } else if now >= escalate {
-            if !send(child.pid(), 9)? { diagnostic.push("SIGKILL denied (EPERM)\n") }
-            escalate = std.u64.MAX
-        }
-        if !progress && !more { std.sys.Clock.sleep(std.time.millis(1)) }
+pub struct RunningChild {
+    priv child: std.sys.IoChild
+    priv attempt: ritual.store.Attempt
+    priv deadline: u64
+    priv grace: u64
+    priv escalate: u64 = std.u64.MAX
+    priv out: Capture = .{}
+    priv err: Capture = .{}
+    priv scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv diagnostic: str = ""
+    priv sensitive: bool
+}
+
+pub fn RunningChild.matches(r: RunningChild, job: str) -> bool { r.attempt.job_id == job }
+
+pub fn abort(move r: RunningChild) needs { std.sys.Process } {
+    let RunningChild { child, .. } = move r
+    std.sys.IoChild.abort(move child)
+}
+
+pub enum Started { Done(ritual.store.Attempt), Live(RunningChild) }
+
+priv fn failed(mut s: ritual.store.Store, move a: ritual.store.Attempt, move reason: str) -> Started
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    a.state = .Failed
+    a.stderr_preview = preview(move reason, mut a.stderr_truncated)
+    a.finished_utc_ms = .Some(ritual.engine.now().wall_utc_ms)
+    s.update(a)?
+    .Done(move a)
+}
+
+pub fn start(mut s: ritual.store.Store, job: ritual.spec.JobSpec, move a: ritual.store.Attempt) -> Started
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let cmd = command(job) catch {
+        d => return failed(mut s, move a, "${d.field}: ${d.message}")?
     }
-    a.stdout_truncated = out.truncated
-    a.stderr_truncated = err.truncated
-    a.stdout_preview = preview(std.text.from_utf8_lossy(out.bytes.view_of()), mut a.stdout_truncated)
-    diagnostic.push(std.text.from_utf8_lossy(err.bytes.view_of()))
+    let sensitive = !job.env.is_empty() || !job.env_file.paths.is_empty()
+    let deadline = ritual.engine.now().monotonic_ms.saturating_add(job.timeout_ms)
+    let child = std.sys.spawn_io(cmd, .{
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true
+    }) catch {
+        e => return failed(mut s, move a, if sensitive { "spawn: failed" } else { "spawn: $e" })?
+    }
+    errdefer std.sys.IoChild.abort(move child)
+    a.pid = .Some(child.pid())
+    a.started_utc_ms = .Some(ritual.engine.now().wall_utc_ms)
+    a.state = .Running
+    s.update(a)?
+    .Live(.{ child, attempt: move a, deadline, grace: job.kill_grace_ms, sensitive })
+}
+
+/// A fixed read budget per pass keeps noisy siblings from starving timers.
+pub fn poll(mut r: RunningChild, stop: bool) -> bool needs { std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let exit = r.child.try_wait()?
+    for _ in 0..4u64 {
+        let first = drain(mut r.child, mut r.out, mut r.scratch, false)?
+        let second = drain(mut r.child, mut r.err, mut r.scratch, true)?
+        if !first && !second { break }
+    }
+    if exit is .Some(status) {
+        match status {
+            .Code(code) => { r.attempt.exit_code = .Some(code) },
+            .Signal(number) => { r.attempt.signal = .Some(number) },
+            .Unknown => { r.attempt.state = .Unknown }
+        }
+        if r.attempt.state == .Running {
+            r.attempt.state = if r.attempt.exit_code == .Some(0) { .Succeeded } else { .Failed }
+        }
+        return true
+    }
+    let now = ritual.engine.now().monotonic_ms
+    if r.attempt.state == .Running && (stop || now >= r.deadline) {
+        r.attempt.state = if stop { .Cancelled } else { .TimedOut }
+        if !send(r.child.pid(), std.os.SIGTERM)? { r.diagnostic.push("SIGTERM denied (EPERM)\n") }
+        r.escalate = now.saturating_add(r.grace)
+    }
+    if now >= r.escalate {
+        if !send(r.child.pid(), 9)? { r.diagnostic.push("SIGKILL denied (EPERM)\n") }
+        r.escalate = std.u64.MAX
+    }
+    false
+}
+
+pub fn finish(mut s: ritual.store.Store, move r: RunningChild) -> ritual.store.Attempt
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let RunningChild { child, attempt: a, out, err, diagnostic, sensitive, .. } = move r
+    std.sys.IoChild.abort(move child)
+    // A child can echo even a partial secret. Don't persist either stream.
+    if !sensitive {
+        a.stdout_truncated = out.truncated
+        a.stderr_truncated = err.truncated
+        a.stdout_preview = preview(std.text.from_utf8_lossy(out.bytes.view_of()), mut a.stdout_truncated)
+        diagnostic.push(std.text.from_utf8_lossy(err.bytes.view_of()))
+    }
     a.stderr_preview = preview(move diagnostic, mut a.stderr_truncated)
+    a.finished_utc_ms = .Some(ritual.engine.now().wall_utc_ms)
+    s.update(a)?
+    a
 }
 
 pub fn run(mut s: ritual.store.Store, watcher: std.sys.SignalWatcher, mut stop: bool,
            until: u64, job: ritual.spec.JobSpec, intended: i64) -> Option<ritual.store.Attempt>
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError } {
-    let .Some(a) = s.claim(ritual.identity(job, intended))? else { return .None }
-    let start = ritual.engine.now()
-    if start.monotonic_ms >= until || std.sys.Signals.try_recv(watcher)?.is_some() {
+    let .Some(claim) = s.claim(ritual.identity(job, intended))? else { return .None }
+    if ritual.engine.now().monotonic_ms >= until || std.sys.Signals.try_recv(watcher)?.is_some() {
         stop = true
-        a.state = .Cancelled
-    } else {
-        let child = std.sys.spawn_io(command(job), .{
-            stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true
-        }) catch {
-            e => {
-                a.state = .Failed
-                a.stderr_preview = preview("spawn: $e", mut a.stderr_truncated)
-                a.finished_utc_ms = .Some(ritual.engine.now().wall_utc_ms)
-                s.update(a)?
-                return .Some(a)
-            }
-        }
-        // On error abort kills and reaps; after try_wait it closes the pipes
-        // and kills any remaining group members without signalling a reused PID.
-        defer std.sys.IoChild.abort(move child)
-        a.pid = .Some(child.pid())
-        a.started_utc_ms = .Some(ritual.engine.now().wall_utc_ms)
-        a.state = .Running
-        s.update(a)?
-        supervise(mut child, watcher, mut stop, start.monotonic_ms.saturating_add(job.timeout_ms), until, job.kill_grace_ms, mut a)?
+        claim.state = .Cancelled
+        claim.finished_utc_ms = .Some(ritual.engine.now().wall_utc_ms)
+        s.update(claim)?
+        return .Some(move claim)
     }
-    a.finished_utc_ms = .Some(ritual.engine.now().wall_utc_ms)
-    s.update(a)?
+    let result = start(mut s, job, move claim)?
+    let r = match move result {
+        .Done(a) => return .Some(move a),
+        .Live(handle) => move handle
+    }
+    {
+        errdefer abort(move r)
+        loop {
+            if ritual.engine.now().monotonic_ms >= until || std.sys.Signals.try_recv(watcher)?.is_some() { stop = true }
+            if poll(mut r, stop)? { break }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+    let a = finish(mut s, move r)?
     .Some(a)
 }

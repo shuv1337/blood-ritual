@@ -87,6 +87,10 @@ test "daemon CLI refuses missing and out of bounds options" {
     provide { std.sys.Clock.Test } {
         assert (try ritual.cli.parse(["run", "file", "--state-dir", "dir"])).is_err()
         assert (try ritual.cli.parse(["daemon", "file", "--state-dir", "dir", "--tick-ms", "0"])).is_err()
+        for flag in ["--max-concurrent", "--retain-attempts"] {
+            assert (try ritual.cli.parse(["daemon", "file", "--state-dir", "dir", flag.clone(), "0"])).is_err()
+            assert (try ritual.cli.parse(["status", "--state-dir", "dir", flag.clone(), "1"])).is_err()
+        }
         assert (try ritual.cli.parse(["status"])).is_err()
         assert (try ritual.cli.parse(["logs", "--state-dir", "dir", "--limit", "1001"])).is_err()
     }

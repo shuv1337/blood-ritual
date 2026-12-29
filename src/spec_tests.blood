@@ -1,5 +1,39 @@
 namespace ritual.spec
 
+test "spec accepts string or ordered env files, validates static values and bundle capacity" {
+    let one = decode(r#"{"id":"a","revision":1,"schedule":{"type":"OneShot","at_utc_ms":0},"argv":["noop"],"env_file":"one","env":{"KEY":"static"}}"#)?
+    assert one.jobs[0].env_file.paths == ["one"] && one.max_concurrent == 8
+    assert decode(std.json.encode(one))? == one
+    let many = decode(r#"{"max_concurrent":2,"jobs":[{"id":"b","revision":1,"schedule":{"type":"OneShot","at_utc_ms":0},"argv":["noop"],"env_file":["one","two"]}]}"#)?
+    assert many.jobs[0].env_file.paths == ["one", "two"] && many.max_concurrent == 2
+    provide { std.sys.MemFs } {
+        one.jobs[0].env_file.paths.clear()
+        let errors = Vec.new<Diagnostic>()
+        for key in ["", "BAD=", "A\0B"] {
+            one.jobs[0].env.insert(key.clone(), "private")
+            assert validate(one, mut errors).is_empty()
+            one.jobs[0].env.clear()
+        }
+        one.jobs[0].env.insert("KEY", "private\0value")
+        assert validate(one, mut errors).is_empty()
+        one.jobs[0].env.clear()
+        one.max_concurrent = 0
+        assert validate(one, mut errors).is_empty()
+        assert errors.len() == 5 && !std.json.encode(errors).contains("private")
+    }
+}
+
+test "spec env parser keeps embedded equals, trims export and rejects malformed entries without values" {
+    let values = Map.new<str, str>()
+    parse_lines("  # ignored\r\n\nexport KEY='a=b'\nNEXT=\" a \"\nEMPTY=\n", mut values)?
+    assert values.get("KEY")? == "a=b" && values.get("NEXT")? == " a " && values.get("EMPTY")? == ""
+    for bad in ["=private", "missing private", "bad key=private", "X='private"] {
+        let result = try parse_lines("\n$bad", mut values)
+        let .Err(d) = result else { assert false; return }
+        assert d.message == "invalid syntax at line 2"
+    }
+}
+
 test "spec strict JSON and bundle round trip" {
     let one = decode(r#"{"id":"a","revision":2,"schedule":{"type":"Interval","every_ms":5},"argv":["echo"],"catch_up":{"Bounded":{"max_runs":2}}}"#)?
     assert decode(std.json.encode(one))? == one

@@ -18,7 +18,13 @@ Use a private local directory with a filesystem that honors file locks, atomic r
 
 `job_id@r<revision>@<intended_utc_ms>` is the unique claim key. The attempt ID is the one-based claim number. Registration persists an initial cursor for each enabled revision before dispatch. The daemon samples the wall clock per job and checks `Skip` lateness again at dispatch. It advances an in-memory cursor on empty ticks and writes a watermark after processing candidates. A restart may rescan empty time. Intervals jump to the relevant suffix. Calendar catch-up searches UTC days backward until it finds enough real matches, then dispatches oldest first. The daemon retains at most 100,000 candidates per job per tick, even with a larger `Bounded` setting. Simulation still rejects reports above 100,000 records.
 
-Keep `journal` and `commit` together for offline backup. Stop writers first. Preserve the old directory before changing schema; v1 has no automatic migration, compaction or retry. Replay time and memory grow with history: the process rebuilds the index from the journal and keeps the latest attempt records in memory. The log limit bounds the response. This design is intended for small local histories.
+### v0.2.0 rotation
+
+Stop writers and copy the complete store before upgrading. The original journal is generation zero. Scheduled claims now include the watermark through that occurrence in the same frame. A manual claim leaves it unchanged. This protects a scheduled occurrence if a crash interrupts the rest of a scan and later compaction removes its terminal row.
+
+Rotation packs a versioned snapshot of retained attempts and all watermarks using Blood's positional `bind.Pack` codec. The writer syncs a private temporary file, renames it to the inactive name (`journal.next` or `journal`), syncs the directory, then durably replaces `commit`. Its v2 envelope checksums the generation, prefix length, prefix checksum and latest suffix frame. The suffix uses the original frame format with absolute offsets. Field order and enum order are part of the packed format.
+
+Before the marker switch, recovery selects the old journal. After it, recovery selects the new journal even if the old file still exists. Readers pin an open descriptor and confirm the generation across open. The writer removes the old name after publication. Back up the marker and all journal files together. The v0.1.0 binary cannot read the new records.
 
 ## Storage choice
 
@@ -33,7 +39,7 @@ Revisit `bsqlite` for indexed history, compaction or multiple writers. No projec
 
 `argv_command` plus `spawn_io` starts a child in its own process group. `Command.env = .Some(entries)` replaces inheritance even when empty. Captured pipes alternate zero-timeout reads, retaining at most 4,096 bytes each and discarding overflow while continuing to drain. Malformed UTF-8 becomes replacement characters, with the resulting text capped at a character boundary. Output is job-controlled. Ritual never logs the environment or command line as metadata.
 
-`Clock.wall` determines due slots. `Clock.now` drives tick deadlines and timeouts. `Signals.wait` sleeps between ticks. During execution, the runner polls `try_wait`, reads both pipes and sleeps 1 ms on no progress. Timeout, shutdown or expiry sends SIGTERM to the leader, then SIGKILL if still alive after `kill_grace_ms` (default 150 ms). On EPERM, Ritual keeps supervising until exit and records the denial with the final result. This can delay shutdown indefinitely. Spawn errors also appear in the bounded stderr preview.
+`Clock.wall` determines due slots. `Clock.now` drives tick deadlines and timeouts. The daemon polls each active handle with a fixed pipe-read budget and waits up to 2 ms between passes, or until the next tick when idle. Jobs with `env` or `env_file` entries suppress output previews. Timeout, shutdown or expiry sends SIGTERM to the process group, then SIGKILL if still alive after `kill_grace_ms` (default 150 ms). Blood 0.0.26 limits `Process.kill` to positive PIDs, so Ritual uses `/bin/kill` with literal arguments and an empty environment for group delivery. If that fails it signals the leader and relies on group cleanup. On EPERM, Ritual keeps supervising until exit and records the denial with the final result. This can delay shutdown indefinitely.
 
 Use `exec` in wrappers: the owned `IoChild` is aborted on scope exit to reap on errors and kill remaining group members. Detached descendants can escape. Blocking filesystem calls, spawn and OS scheduling can extend a deadline. A hard daemon death cannot guarantee termination of its children or exactly-once external effects.
 
