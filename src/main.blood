@@ -1,0 +1,81 @@
+namespace ritual
+
+@derive(std.Json)
+pub struct Report {
+    ok: bool
+    jobs: u64 = 0
+    diagnostics: Vec<ritual.spec.Diagnostic> = []
+    events: Vec<Event> = []
+}
+
+priv fn render(report: Report, command: str, json: bool) -> str {
+    if json { return "${std.json.encode(report)}\n" }
+    let out = ""
+    if !report.ok {
+        for d in report.diagnostics {
+            if !d.job_id.is_empty() { out.push("${d.job_id}: ") }
+            out.push("${d.field}: ${d.message}\n")
+        }
+    } else if command == "validate" {
+        out.push("valid: ${report.jobs} job(s)\n")
+    } else {
+        out.push("INTENDED UTC\tOCCURRENCE\tOUTCOME")
+        if command == "simulate" { out.push("\tWALL UTC\tMONO MS") }
+        out.push("\n")
+        for e in report.events {
+            let name = std.json.encode(e.outcome)
+            out.push("${ritual.tz.format(e.id.intended_instant_utc_ms)}\t${e.id.key()}\t${name[1..name.len()-1]}")
+            if command == "simulate" { out.push("\t${ritual.tz.format(e.wall_utc_ms)}\t${e.monotonic_ms}") }
+            out.push("\n")
+        }
+    }
+    out
+}
+
+priv fn run(opts: ritual.cli.Options) -> Report needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(opts.file) ?? return .{
+        ok: false, diagnostics: [.{ field: "file", message: "cannot read UTF-8 file ${opts.file}" }]
+    }
+    let bundle = try { ritual.spec.decode(text)? } catch {
+        std.json.Bad { at, field, expected, found } => {
+            return .{ ok: false, diagnostics: [.{ field: field ?? "json", message: "byte $at: expected $expected, found $found" }] }
+        }
+    }
+    let diagnostics = Vec.new<ritual.spec.Diagnostic>()
+    let plans = ritual.spec.validate(bundle, mut diagnostics)
+    if !diagnostics.is_empty() { return .{ ok: false, diagnostics } }
+    let jobs = plans.len()
+    let events: Vec<Event> = try {
+        match opts.command {
+            "next" => ritual.cli.predict(opts, plans)?,
+            "simulate" => ritual.cli.simulate(opts, move plans)?,
+            _ => []
+        }
+    } catch {
+        ritual.schedule.WindowTooLarge {} => {
+            return .{ ok: false, diagnostics: [.{ field: "window", message: "over 100000 records; shorten the window" }] }
+        }
+    }
+    .{ ok: true, jobs, events }
+}
+
+pub fn execute(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() == 1 && args[0] == "--help" { std.sys.Stdio.write_out(ritual.cli.HELP)?; return 0 }
+    if args.len() == 1 && args[0] == "--version" { std.sys.Stdio.write_out("ritual 0.1.0\n")?; return 0 }
+    let json = args.contains("--json")
+    let opts = try { ritual.cli.parse(args)? } catch {
+        diagnostic => {
+            std.sys.Stdio.write_out(render(.{ ok: false, diagnostics: [diagnostic] }, "", json))?
+            return 2
+        }
+    }
+    let report = run(opts)
+    std.sys.Stdio.write_out(render(report, opts.command, json))?
+    if report.ok { 0 } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    try { execute(std.os.args())? } catch {
+        e => { std.sys.Stdio.eprintln("ritual: $e"); 1 }
+    }
+}

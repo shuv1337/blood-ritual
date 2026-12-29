@@ -1,0 +1,139 @@
+namespace ritual.spec
+
+@derive(std.Json, Eq, Show)
+@std.Json(tag: "type", deny_unknown_fields)
+pub enum Schedule {
+    Cron { expression: str }
+    Interval { every_ms: u64, anchor_utc_ms: Option<i64> = .None }
+    OneShot { at_utc_ms: i64 }
+}
+
+@derive(Copy, std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub enum CatchUp { Skip, Latest, Bounded { max_runs: u64 } }
+
+@derive(Copy, std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub enum Overlap { Skip, Queue { max_depth: u64 }, Allow }
+
+@derive(Copy, std.Json, Eq, Show)
+pub enum Gap { Skip, ShiftForward }
+
+@derive(Copy, std.Json, Eq, Show)
+pub enum Fold { First, Second, Both }
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct JobSpec {
+    id: str
+    revision: u64
+    schedule: Schedule
+    timezone: str = "UTC"
+    argv: Vec<str>
+    cwd: Option<str> = .None
+    env_allowlist: Vec<str> = []
+    timeout_ms: u64 = 60000
+    catch_up: CatchUp = .Skip
+    overlap: Overlap = .Skip
+    dst_gap: Gap = .Skip
+    dst_fold: Fold = .First
+    enabled: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct JobBundle { jobs: Vec<JobSpec> }
+
+@derive(std.Json, Show)
+pub struct Diagnostic { job_id: str = "", field: str, message: str }
+
+pub fn decode(text: str) -> JobBundle fails { std.json.Bad } {
+    let root = std.json.Cursor.new(text)
+    if (try root.field("jobs")).is_ok() { return std.json.decode<JobBundle>(text)? }
+    .{ jobs: [std.json.decode<JobSpec>(text)?] }
+}
+
+pub enum Pattern {
+    Calendar { cron: ritual.cron.Cron, zone: time.TimeZone }
+    Interval { every: u64, anchor: i64 }
+    Once(i64)
+}
+
+pub struct Plan { job: JobSpec, pattern: Pattern }
+
+priv fn identifier(s: str, env: bool) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if std.text.is_ascii_alpha(b) || b == 95 { continue }
+        if std.text.is_ascii_digit(b) && (!env || i > 0) { continue }
+        if !env && i > 0 && (b == 45 || b == 46) { continue }
+        return false
+    }
+    true
+}
+
+priv fn issue(mut errors: Vec<Diagnostic>, job: JobSpec, field: str, message: str) {
+    errors.push(.{ job_id: job.id.clone(), field: field.clone(), message: message.clone() })
+}
+
+priv fn in_range(ms: i64) -> bool { ms >= -ritual.tz.LIMIT && ms <= ritual.tz.LIMIT }
+
+priv fn compile(job: JobSpec, mut errors: Vec<Diagnostic>) -> Option<Pattern> needs { std.sys.Fs } {
+    let zone = ritual.tz.load(job.timezone)
+    if zone.is_none() { issue(mut errors, job, "timezone", "unknown or unreadable IANA timezone") }
+    match job.schedule {
+        .Cron(expr) => {
+            let .Some(cron) = ritual.cron.parse(expr) else {
+                issue(mut errors, job, "schedule.expression", "invalid five-field cron or macro")
+                return .None
+            }
+            .Some(.Calendar { cron, zone: zone? })
+        },
+        .Interval { every_ms, anchor_utc_ms } => {
+            if every_ms == 0 { issue(mut errors, job, "schedule.every_ms", "must be positive") }
+            let anchor = anchor_utc_ms ?? 0
+            if !in_range(anchor) { issue(mut errors, job, "schedule.anchor_utc_ms", "timestamp out of range") }
+            .Some(.Interval { every: every_ms, anchor })
+        },
+        .OneShot(at) => {
+            if !in_range(at) { issue(mut errors, job, "schedule.at_utc_ms", "timestamp out of range") }
+            .Some(.Once(at))
+        }
+    }
+}
+
+/// Resolve zone data and parse expressions once, before entering the pure engine.
+pub fn validate(bundle: JobBundle, mut errors: Vec<Diagnostic>) -> Vec<Plan> needs { std.sys.Fs } {
+    let ids = Set.new<str>()
+    let plans = Vec.new<Plan>()
+    if bundle.jobs.is_empty() { errors.push(.{ field: "jobs", message: "empty bundle" }) }
+    for job in bundle.jobs {
+        if !identifier(job.id, false) { issue(mut errors, job, "id", "expected [A-Za-z0-9_][A-Za-z0-9_.-]*") }
+        if !ids.insert(job.id.clone()) { issue(mut errors, job, "id", "duplicate job") }
+        if job.revision == 0 { issue(mut errors, job, "revision", "must be positive") }
+        if job.argv.is_empty() || job.argv[0].trim().is_empty() {
+            issue(mut errors, job, "argv", "missing executable")
+        }
+        for arg in job.argv {
+            if arg.contains("\0") { issue(mut errors, job, "argv", "embedded NUL") }
+        }
+        if job.cwd is .Some(dir) {
+            if dir.is_empty() || dir.contains("\0") { issue(mut errors, job, "cwd", "invalid directory") }
+        }
+        let env = Set.new<str>()
+        for name in job.env_allowlist {
+            if !identifier(name, true) || !env.insert(name.clone()) {
+                issue(mut errors, job, "env_allowlist", "invalid or duplicate variable name")
+            }
+        }
+        if job.timeout_ms == 0 { issue(mut errors, job, "timeout_ms", "must be positive") }
+        if job.catch_up is .Bounded(0) { issue(mut errors, job, "catch_up.max_runs", "must be positive") }
+        if job.overlap is .Queue(0) { issue(mut errors, job, "overlap.max_depth", "must be positive") }
+        if compile(job, mut errors) is .Some(pattern) {
+            plans.push(.{ job: job.clone(), pattern })
+        }
+    }
+    if !errors.is_empty() { return [] }
+    plans
+}

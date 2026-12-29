@@ -1,0 +1,114 @@
+namespace ritual.schedule
+
+priv fn calendar(expr: str, name: str) -> ritual.spec.Plan needs { std.sys.Fs } fails { std.NotFound } {
+    let .Some(cron) = ritual.cron.parse(expr) else { fail std.NotFound {} }
+    let .Some(zone) = ritual.tz.load(name) else { fail std.NotFound {} }
+    .{
+        job: .{ id: "test", revision: 1, argv: ["demo"], timezone: name.clone(), schedule: .Cron(expr.clone()) },
+        pattern: .Calendar { cron, zone }
+    }
+}
+
+priv fn ms(text: str) -> i64 {
+    let value = ritual.tz.parse(text)
+    assert value.is_some()
+    value ?? 0
+}
+
+priv fn following(plan: ritual.spec.Plan, from: str) -> Option<i64> {
+    let cache = CalendarCache {}
+    next(plan, mut cache, ms(from))
+}
+
+test "interval anchors are inclusive and steps agree with enumeration" {
+    verify.property(seed: 143, trials: 200) { mut t =>
+        let anchor = t.pick(100).to_i64() - 50
+        let after = t.pick(200).to_i64() - 100
+        let every = t.pick(40) + 1
+        let p = ritual.spec.Plan {
+            job: .{ id: "a", argv: ["demo"], revision: 1, schedule: .Interval { every_ms: every, anchor_utc_ms: .Some(anchor) } },
+            pattern: .Interval { every, anchor }
+        }
+        let cache = CalendarCache {}
+        let expected = anchor
+        while expected <= after { expected += every.to_i64() }
+        next(p, mut cache, after) == .Some(expected)
+    }
+}
+
+test "interval overflow and window limit do not wrap or truncate" {
+    let p = ritual.spec.Plan {
+        job: .{ id: "a", argv: ["demo"], revision: 1, schedule: .Interval { every_ms: std.u64.MAX } },
+        pattern: .Interval { every: std.u64.MAX, anchor: 0 }
+    }
+    let cache = CalendarCache {}
+    assert next(p, mut cache, 0).is_none()
+    assert (try due(p, mut cache, -1, 0, 0)).is_err()
+    p.job.enabled = false
+    assert next(p, mut cache, -1).is_none()
+}
+
+test "calendar leap centuries, month ends, impossible dates and signed epochs" {
+    provide { std.sys.MemFs } {
+        assert following(calendar("0 0 29 FEB *", "UTC")?, "2096-02-29T00:00:00Z") == .Some(ms("2104-02-29T00:00:00Z"))
+        assert following(calendar("0 0 31 * *", "UTC")?, "2026-04-01T00:00:00Z") == .Some(ms("2026-05-31T00:00:00Z"))
+        assert following(calendar("0 0 31 FEB *", "UTC")?, "0").is_none()
+        assert following(calendar("0 0 29 2 */7", "UTC")?, "2026-01-01T00:00:00Z") == .Some(ms("2026-02-01T00:00:00Z"))
+        assert following(calendar("@hourly", "UTC")?, "-1") == .Some(0)
+        assert ritual.tz.format(ms("1970-01-01T00:59:59.999+01:00")) == "1969-12-31T23:59:59.999Z"
+    }
+}
+
+test "calendar UTC day includes the previous local evening" {
+    provide { std.sys.Host } {
+        let p = calendar("0 20 * * *", "America/Los_Angeles")?
+        assert following(p, "2026-01-01T00:00:00Z") == .Some(ms("2026-01-01T04:00:00Z"))
+    }
+}
+
+test "calendar 2026 US spring gaps and shifted instants" {
+    provide { std.sys.Host } {
+        for name in ["America/Los_Angeles", "America/New_York"] {
+            let p = calendar("30 2 * * *", name)?
+            let start = ms("2026-03-08T00:00:00Z")
+            let shifted = if name == "America/Los_Angeles" { ms("2026-03-08T10:30:00Z") } else { ms("2026-03-08T07:30:00Z") }
+            let cache = CalendarCache {}
+            assert next(p, mut cache, start) == .Some(shifted + 23 * 3600000)
+            let skipped = due(p, mut cache, start, shifted, 1)?
+            assert skipped.len() == 1 && skipped[0].skipped_gap
+            p.job.dst_gap = .ShiftForward
+            assert following(p, "2026-03-08T00:00:00Z") == .Some(shifted)
+        }
+    }
+}
+
+test "calendar 2026 US fall folds first second both" {
+    provide { std.sys.Host } {
+        for name in ["America/Los_Angeles", "America/New_York"] {
+            let p = calendar("30 1 * * *", name)?
+            let start = "2026-11-01T00:00:00Z"
+            let first = if name == "America/Los_Angeles" { ms("2026-11-01T08:30:00Z") } else { ms("2026-11-01T05:30:00Z") }
+            assert following(p, start) == .Some(first)
+            assert following(p, "$first") == .Some(first + 25 * 3600000)
+            p.job.dst_fold = .Second
+            assert following(p, start) == .Some(first + 3600000)
+            p.job.dst_fold = .Both
+            assert following(p, start) == .Some(first)
+            assert following(p, "$first") == .Some(first + 3600000)
+        }
+    }
+}
+
+test "calendar future POSIX footer, interleaved fold and gap collision" {
+    provide { std.sys.Host } {
+        let p = calendar("15,45 1 * * *", "America/Los_Angeles")?
+        p.job.dst_fold = .Both
+        assert following(p, "2026-11-01T08:45:00Z") == .Some(ms("2026-11-01T09:15:00Z"))
+        assert following(p, "2100-07-01T00:00:00Z") == .Some(ms("2100-07-01T08:15:00Z"))
+        assert following(p, "2100-01-01T00:00:00Z") == .Some(ms("2100-01-01T09:15:00Z"))
+        let both = calendar("30 2,3 * * *", "America/New_York")?
+        let cache = CalendarCache {}
+        let slots = due(both, mut cache, ms("2026-03-08T00:00:00Z"), ms("2026-03-08T23:59:00Z"), 1)?
+        assert slots.len() == 1 && !slots[0].skipped_gap
+    }
+}

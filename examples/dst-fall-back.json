@@ -1,0 +1,9 @@
+{
+  "id": "nightly",
+  "revision": 1,
+  "schedule": { "type": "Cron", "expression": "30 1 * * *" },
+  "timezone": "America/New_York",
+  "dst_fold": "Both",
+  "argv": ["echo", "nightly"],
+  "overlap": "Allow"
+}

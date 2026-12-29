@@ -1,0 +1,37 @@
+namespace ritual
+
+@derive(Eq, Hash, Show, std.Json)
+pub struct OccurrenceId {
+    job_id: str
+    schedule_revision: u64
+    intended_instant_utc_ms: i64
+}
+
+pub fn OccurrenceId.key(id: OccurrenceId) -> str {
+    "${id.job_id}@r${id.schedule_revision}@${id.intended_instant_utc_ms}"
+}
+
+pub fn identity(job: ritual.spec.JobSpec, ms: i64) -> OccurrenceId {
+    .{ job_id: job.id.clone(), schedule_revision: job.revision, intended_instant_utc_ms: ms }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Outcome {
+    Scheduled, Claimed, SkippedOverlap, SkippedCatchUp, SkippedDstGap,
+    Queued, DroppedQueueFull, Completed
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Event {
+    id: OccurrenceId
+    outcome: Outcome
+    wall_utc_ms: i64
+    monotonic_ms: u64
+}
+
+pub fn compare(a: Event, b: Event) -> std.Ordering {
+    if a.id.intended_instant_utc_ms == b.id.intended_instant_utc_ms {
+        return a.id.job_id.cmp(b.id.job_id)
+    }
+    a.id.intended_instant_utc_ms.cmp(b.id.intended_instant_utc_ms)
+}

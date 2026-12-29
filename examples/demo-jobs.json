@@ -1,0 +1,25 @@
+{
+  "jobs": [
+    {
+      "id": "heartbeat",
+      "revision": 1,
+      "schedule": { "type": "Interval", "every_ms": 1000, "anchor_utc_ms": 0 },
+      "timezone": "UTC",
+      "argv": ["echo", "tick"],
+      "cwd": null,
+      "env_allowlist": [],
+      "timeout_ms": 5000,
+      "catch_up": { "Bounded": { "max_runs": 2 } },
+      "overlap": { "Queue": { "max_depth": 1 } },
+      "enabled": true
+    },
+    {
+      "id": "announce",
+      "revision": 2,
+      "schedule": { "type": "OneShot", "at_utc_ms": 2000 },
+      "argv": ["echo", "hello"],
+      "catch_up": "Latest",
+      "overlap": "Skip"
+    }
+  ]
+}
