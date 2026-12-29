@@ -4,11 +4,11 @@
 
 **Claim the run. Start the job. Remember what happened.**
 
-**TL;DR:** A native [Blood](https://blood-lang.org) scheduler for one user on one host.<br>
+**v0.2.0** · A native [Blood](https://blood-lang.org) scheduler for one user on one host.<br>
 Try `next` to see both 1:30 a.m. runs when the clocks fall back.
 
 <img alt="Blood 0.0.26" src="https://img.shields.io/badge/Blood-0.0.26-c4281c?style=flat-square&amp;labelColor=1a0506"> <img alt="Pure Blood · Zero FFI" src="https://img.shields.io/badge/Pure%20Blood-Zero%20FFI-c4281c?style=flat-square&amp;labelColor=1a0506"> <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-c4281c?style=flat-square&amp;labelColor=1a0506"></a><br>
-<img alt="40 tests" src="https://img.shields.io/badge/tests-40-c4281c?style=flat-square&amp;labelColor=1a0506"> <img alt="Release binary: 913,512 bytes" src="https://img.shields.io/badge/release-913%2C512%20bytes-c4281c?style=flat-square&amp;labelColor=1a0506"> <img alt="Idle PSS: 1,037 KiB" src="https://img.shields.io/badge/idle%20PSS-1%2C037%20KiB-c4281c?style=flat-square&amp;labelColor=1a0506">
+<img alt="47 tests" src="https://img.shields.io/badge/tests-47-c4281c?style=flat-square&amp;labelColor=1a0506"> <img alt="Release binary: 1,018,992 bytes" src="https://img.shields.io/badge/release-1%2C018%2C992%20bytes-c4281c?style=flat-square&amp;labelColor=1a0506">
 
 [What you get](#what-you-get) · [Numbers](#numbers) · [Try it](#try-it) · [Architecture](#architecture) · [Trust boundaries](#contracts--trust-boundaries) · [What works](#what-works) · [Limits](#what-doesnt-yet)
 
@@ -21,11 +21,15 @@ Try `next` to see both 1:30 a.m. runs when the clocks fall back.
 
 - **A preview of time.** Check a cron expression against an IANA timezone. Simulate a clock jump, a missed run or a full queue without starting a process.
 - **A durable answer after a crash.** Ritual commits each claim before spawn. If the result is uncertain, the next writer records `Unknown` and leaves the decision to you.
+- **Room for a slow job.** The daemon supervises eight children by default. Skip overlaps, queue them in order or allow parallel runs. Reload a validated bundle with SIGHUP.
+- **Private inputs and bounded history.** Read private environment files at dispatch. Keep the newest 5,000 finished attempts plus all uncertain work and schedule watermarks.
 - **One executable.** Run a job now or keep the foreground daemon open. Inspect committed attempts from a second terminal. Every command accepts `--json`.
 
 ## Numbers
 
-Ritual validated a job in **0.221 ms**. Running `/bin/true` in a fresh store took **113.415 ms**. The second number includes creating the store and syncing each transition.
+**v0.2.0:** [The lifecycle test](tests/lifecycle.sh) compacted 10,010 synthetic terminal attempts to 5,000, reducing the journal from 3,714,956 to 213,668 bytes. Median warm launches on Linux x86-64 (nine each): **2.019 ms** for a disabled daemon with a 1 ms lifetime, **0.779 ms** for `status`, **0.717 ms** for `logs`. Large previews and unresolved attempts add work.
+
+The original **v0.1.0** benchmark below includes creating the store and syncing each transition for a manual run.
 
 <img src="docs/media/bench.svg" width="920" alt="Ritual used less idle memory and started faster than the Python poller. Manual runs, scheduled dispatch and recovery took longer. Exact measurements follow.">
 
@@ -59,7 +63,7 @@ Ritual validated a job in **0.221 ms**. Running `/bin/true` in a fresh store too
 
 ## Try it
 
-Use Linux x86-64, Blood **0.0.26** and installed IANA zoneinfo. Run these commands from the checkout root. This test setup needs writable `/mnt/data` directories, `ionice`, `nice` and Python 3 for the process tests. The first package fetch may need network access.
+Use Linux x86-64, Blood **0.0.26**, `/bin/kill` and installed IANA zoneinfo. Run these commands from the checkout root. This test setup needs writable `/mnt/data` directories, `ionice`, `nice` and Python 3 for the process tests. The first package fetch may need network access.
 
 ```sh
 B="$HOME/.blood/versions/0.0.26-linux-x86_64/blood"
@@ -120,7 +124,8 @@ D=$(mktemp -d)
 ```
 
 ```sh
-"$R" daemon examples/demo-jobs.json --state-dir "$D" --tick-ms 100 --for-ms 1500
+"$R" daemon examples/demo-jobs.json --state-dir "$D" --tick-ms 100 --for-ms 1500 \
+    --max-concurrent 8 --retain-attempts 5000
 ```
 
 ```text
@@ -170,11 +175,11 @@ Only the two writer commands can reach the child process.
 | [tz](src/tz.blood) | Load zones and resolve civil time | Fs for zone data |
 | [schedule](src/schedule.blood) | Find slots and cache UTC days | Pure |
 | [occurrence](src/occurrence.blood) | Build identities and event types | Pure |
-| [spec](src/spec.blood) | Decode strict JSON and compile plans | Fs for zones |
+| [spec](src/spec.blood), [env](src/env.blood) | Decode strict JSON, validate inputs and compile plans | Fs for zones and private files |
 | [engine](src/engine.blood) | Apply catch-up, overlap and queue rules | Pure ticks; Clock for `now` |
-| [store](src/store.blood) | Lock, commit, replay and repair | Fs, Process, Clock |
+| [store](src/store.blood), [compact](src/compact.blood) | Lock, commit, rotate, replay and repair | Fs, Process, Clock |
 | [runner](src/runner.blood) | Start a group, drain pipes, enforce deadlines | Process, Env, Signals, Clock, Fs |
-| [daemon](src/daemon.blood) | Scan jobs in order, dispatch, report status | Clock, Signals, Fs, Process, Env |
+| [daemon](src/daemon.blood) | Own the store, poll children, reload and dispatch | Clock, Signals, Fs, Process, Env, Stdio |
 | [cli](src/cli.blood) | Parse options and drive predictions | Clock for default start |
 | [main](src/main.blood) | Route commands, format text or JSON, return exit codes | Stdio and command capabilities |
 
@@ -184,8 +189,9 @@ Only the two writer commands can reach the child process.
 - **Civil time.** `dst_gap` defaults to `Skip`. `ShiftForward` moves 02:30 to 03:30 in a one-hour gap. `dst_fold` selects `First` (default), `Second` or `Both`. A real match takes priority over a shifted collision.
 - **Crash recovery.** A crash after spawn can leave `Claimed` or `Running`. The next writer records `Unknown` and never silently replays that key. A child may survive. Check external effects before any manual retry.
 - **Storage.** Use a trusted parent on a local filesystem with locks, atomic rename and sync. Ritual creates a private `0700` directory and `0600` files. It rejects a symlink at the directory leaf and uses `O_NOFOLLOW` for the lock, journal and commit marker. One writer per store. `status` and `logs` probe activity, release the probe immediately and read committed state without recovery.
-- **Execution.** Supply trusted `argv`, preferably with an absolute executable. There is no implicit shell. The child gets null stdin, the specified `cwd` or caller's directory, and only variables named in `env_allowlist`. Keep secrets out of output: the journal stores up to 4,096 bytes per stream, including spawn diagnostics.
-- **Shutdown.** `timeout_ms` defaults to 60,000. Ritual sends SIGTERM to the leader, then SIGKILL after `kill_grace_ms` (default 150). Wrappers should `exec` the target. Group cleanup kills remaining descendants; detached processes can escape. Permission denial can keep the worker waiting for exit.
+- **Execution.** Supply trusted `argv`, preferably with an absolute executable. There is no implicit shell. The child gets null stdin and the specified `cwd` or caller's directory. Environment precedence, lowest first: host `env_allowlist`, `env_file` in order, static `env`. Jobs using files or static values suppress both child previews. Other jobs retain up to 4,096 bytes per stream.
+- **Shutdown.** `timeout_ms` defaults to 60,000. SIGINT and SIGTERM cancel all active jobs. Ritual sends SIGTERM to each process group, then SIGKILL after its `kill_grace_ms` (default 150) if the leader is still running. Wrappers should `exec` the target. Group cleanup kills remaining descendants; detached processes can escape. Permission denial can delay exit.
+- **Upgrades.** Stop writers and back up the whole state directory before upgrading. v0.2.0 can read v0.1.0 stores. Older binaries cannot replay the new scheduled claims or packed snapshots.
 
 [Job fields and scheduling rules](docs/usability.md) · [Crash cases and backups](docs/phase2-store-and-bench.md) · [Design goals](docs/design.md)
 
@@ -193,7 +199,7 @@ Only the two writer commands can reach the child process.
 
 | Today | Evidence |
 |---|---|
-| One host, one user, isolated Linux x86-64 runs | 40 Blood tests and a release build |
+| One host, one user, isolated Linux x86-64 runs | 47 Blood tests and a release build |
 | Cron, intervals, one-shots and clock changes | [Calendar cases](src/schedule_tests.blood), [simulation properties](src/engine_tests.blood) and [dispatch regressions](src/dispatch_tests.blood) |
 | Private state and inspection during execution | [Store tests](src/store_tests.blood) and [process lifecycle](tests/lifecycle.sh) |
 | Signal-aware shutdown and restart | SIGINT and SIGTERM recorded `Cancelled`; SIGKILL recovered as `Unknown`. No replay in any case. |
@@ -202,8 +208,8 @@ Only the two writer commands can reach the child process.
 
 | Limit | Consequence |
 |---|---|
-| Serial execution | If a slow job delays a later `Skip` run beyond `misfire_grace_ms` (default: one tick), the daemon drops it without recording an attempt in the journal. Raise `misfire_grace_ms` or set `"catch_up": "Latest"`. Parallel overlap and queues are simulation features. |
-| Growing journal | Startup and queries replay history. No compaction, retention policy or automatic migration. |
+| Saturated slots | Deferred `Skip` runs can expire past `misfire_grace_ms`. Queues are in memory; restart applies catch-up from the committed watermark. |
+| Retention | The terminal count can exceed the target by 1,000 between rotations. `Unknown` attempts and revision watermarks have no expiry. |
 | External side effects | No exactly-once guarantee or automatic retry of uncertain work. |
 | Deployment | No production cron/systemd migration, service installer, RPC/MCP endpoint or cross-host coordination. Other platforms remain unverified. |
 

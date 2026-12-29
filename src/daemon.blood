@@ -71,64 +71,188 @@ priv fn candidates(plan: ritual.spec.Plan, mut cache: ritual.schedule.CalendarCa
     ritual.schedule.due(plan, mut cache, after, through, count)?
 }
 
-priv fn tick(mut s: ritual.store.Store, plans: Vec<ritual.spec.Plan>, mut caches: Vec<ritual.schedule.CalendarCache>,
-             mut scanned_through: Vec<i64>, watcher: std.sys.SignalWatcher, until: u64, grace: ritual.engine.GraceMs) -> bool
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError } {
-    for i in 0..plans.len() {
-        let plan = plans[i]
-        if !plan.job.enabled { continue }
-        let through = ritual.engine.now().wall_utc_ms
-        let last = scanned_through[i]
-        if through <= last { continue }
-        let slots = candidates(plan, mut caches[i], last, through)
-            ?? fail std.sys.io(.Invalid, "over 100000 due slots")
-        let remaining = slots.len()
-        for slot in slots {
-            let now = ritual.engine.now()
-            if now.monotonic_ms >= until || std.sys.Signals.try_recv(watcher)?.is_some() { return false }
-            let late = std.num.max(now.wall_utc_ms, through) - slot.ms
-            let selected = ritual.engine.keep(plan.job, remaining, late, grace)
-            remaining -= 1
-            if !selected { continue }
-            let stop = false
-            let _ = ritual.runner.run(mut s, watcher, mut stop, until, plan.job, slot.ms)?
-            if stop { return false }
-        }
-        // No cursor can advance past work that hasn't been claimed. If a
-        // crash precedes this write, the occurrence index rejects duplicates.
-        if !slots.is_empty() { s.advance("${plan.job.id}@r${plan.job.revision}", through)? }
-        scanned_through[i] = through
-    }
-    true
+priv struct Cursor {
+    key: str
+    through: i64
+    cache: ritual.schedule.CalendarCache = .{}
+    queue: std.VecDeque<i64> = std.VecDeque.new<i64>()
+    deferred: bool = false
 }
 
-pub fn serve(mut s: ritual.store.Store, plans: Vec<ritual.spec.Plan>, opts: ritual.cli.Options,
+priv fn register(mut s: ritual.store.Store, plans: Vec<ritual.spec.Plan>, mut old: Vec<Cursor>) -> Vec<Cursor>
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let now = ritual.engine.now().wall_utc_ms
+    let cursors = Vec.new<Cursor>()
+    for plan in plans {
+        let key = "${plan.job.id}@r${plan.job.revision}"
+        let last = s.watermarks.get_cloned(key) ?? initial(plan, now)
+        let c = Cursor { key: key.clone(), through: last }
+        if plan.job.enabled {
+            s.advance(key, last)?
+            for previous in mut old {
+                if previous.key == key {
+                    c.through = std.num.max(previous.through, last)
+                    c.queue = std.mem.replace(mut previous.queue, std.VecDeque.new<i64>())
+                    break
+                }
+            }
+        }
+        cursors.push(move c)
+    }
+    cursors
+}
+
+priv fn busy(active: Vec<ritual.runner.RunningChild>, id: str) -> bool {
+    for r in active { if r.matches(id) { return true } }
+    false
+}
+
+@derive(Copy)
+priv struct Control {
+    until: u64
+    signal: Option<std.sys.Signal> = .None
+}
+
+priv fn launch(mut s: ritual.store.Store, mut active: Vec<ritual.runner.RunningChild>, job: ritual.spec.JobSpec, ms: i64,
+               watcher: std.sys.SignalWatcher, mut control: Control)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
+    let .Some(claim) = s.claim_scheduled(ritual.identity(job, ms))? else { return }
+    control.signal = std.sys.Signals.try_recv(watcher)?
+    if ritual.engine.now().monotonic_ms >= control.until || control.signal == .Some(.Int) || control.signal == .Some(.Term) {
+        claim.state = .Cancelled
+        claim.finished_utc_ms = .Some(ritual.engine.now().wall_utc_ms)
+        s.update(claim)?
+        return
+    }
+    let result = ritual.runner.start(mut s, job, move claim)?
+    match move result {
+        .Live(r) => active.push(move r),
+        .Done(_) => {}
+    }
+}
+
+// An accepted queue entry already passed grace. Keep the durable watermark
+// behind it until claimed. Global saturation instead leaves the scan open,
+// so that catch-up and grace are checked again when a slot becomes free.
+priv fn scan(mut s: ritual.store.Store, mut active: Vec<ritual.runner.RunningChild>, mut c: Cursor,
+             plan: ritual.spec.Plan, capacity: u64, grace: ritual.engine.GraceMs, tick: bool,
+             watcher: std.sys.SignalWatcher, mut control: Control)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
+    if !plan.job.enabled { return }
+    let changed = false
+    while !c.queue.is_empty() && active.len() < capacity && !busy(active, plan.job.id) {
+        if ritual.engine.now().monotonic_ms >= control.until { return }
+        let .Some(ms) = c.queue.pop_front() else { break }
+        launch(mut s, mut active, plan.job, ms, watcher, mut control)?
+        if control.signal.is_some() { return }
+        changed = true
+    }
+    let through = ritual.engine.now().wall_utc_ms
+    if (tick || c.deferred) && through > c.through {
+        let slots = candidates(plan, mut c.cache, c.through, through)
+            ?? fail std.sys.io(.Invalid, "over 100000 due slots")
+        let remaining = slots.len()
+        c.deferred = false
+        c.through = through
+        if !slots.is_empty() { changed = true }
+        for slot in slots {
+            let now = ritual.engine.now()
+            if now.monotonic_ms >= control.until { return }
+            let selected = ritual.engine.keep(plan.job, remaining, std.num.max(now.wall_utc_ms, through) - slot.ms, grace)
+            remaining -= 1
+            if !selected { continue }
+            if plan.job.overlap != .Allow && (busy(active, plan.job.id) || !c.queue.is_empty()) {
+                if plan.job.overlap is .Queue(depth) {
+                    if c.queue.len() < depth { c.queue.push_back(slot.ms) }
+                }
+            } else if active.len() >= capacity {
+                c.through = slot.ms - 1
+                c.deferred = true
+                break
+            } else {
+                launch(mut s, mut active, plan.job, slot.ms, watcher, mut control)?
+                if control.signal.is_some() {
+                    c.through = slot.ms
+                    c.deferred = remaining > 0
+                    break
+                }
+            }
+        }
+    }
+    if changed {
+        let mark = if c.queue.front() is .Some(first) { first - 1 } else { c.through }
+        s.advance(c.key, mark)?
+    }
+}
+
+priv fn retire(mut s: ritual.store.Store, mut active: Vec<ritual.runner.RunningChild>, stop: bool) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let before = active.len()
+    let i = before
+    while i > 0 {
+        i -= 1
+        if ritual.runner.poll(mut active[i], stop)? {
+            let r = active.swap_remove(i) ?? fail std.sys.io(.Invalid, "missing child")
+            let _ = ritual.runner.finish(mut s, move r)?
+        }
+    }
+    before != active.len()
+}
+
+priv fn cleanup(move active: Vec<ritual.runner.RunningChild>) needs { std.sys.Process } {
+    for r in move active { ritual.runner.abort(move r) }
+}
+
+pub fn serve(mut s: ritual.store.Store, move config: ritual.Config, opts: ritual.cli.Options,
              watcher: std.sys.SignalWatcher)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError } {
-    let caches = Vec.new<ritual.schedule.CalendarCache>()
-    let scanned_through = Vec.new<i64>()
-    let start = ritual.engine.now()
-    let next = start.monotonic_ms
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Signals, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let active = Vec.new<ritual.runner.RunningChild>()
+    defer cleanup(move active)
+    s.maintain(opts.retain_attempts)?
+    let next = ritual.engine.now().monotonic_ms
     let until = if opts.for_ms == 0 { std.u64.MAX } else { next.saturating_add(opts.for_ms) }
     let grace = ritual.engine.GraceMs(opts.tick_ms.to_i64())
-    // Register all jobs before the first child can block this serial worker.
-    for plan in plans {
-        caches.push(.{})
-        let key = "${plan.job.id}@r${plan.job.revision}"
-        let last = s.watermarks.get_cloned(key) ?? initial(plan, start.wall_utc_ms)
-        if plan.job.enabled { s.advance(key, last)? }
-        scanned_through.push(last)
-    }
+    let empty = Vec.new<Cursor>()
+    let cursors = register(mut s, config.plans, mut empty)?
+    let first = 0u64
+    let signal = std.sys.Signals.try_recv(watcher)?
+    let stop = false
     loop {
         let now = ritual.engine.now().monotonic_ms
-        if now >= until { break }
-        if now < next {
-            let ms = std.num.min(next, until) - now
-            if std.sys.Signals.wait(watcher, .Some(ms * 1000000))?.is_some() { break }
-            continue
+        if now >= until || signal == .Some(.Int) || signal == .Some(.Term) { stop = true }
+        if !stop && signal == .Some(.Hup) {
+            match try ritual.read_plans(opts) {
+                .Ok(fresh) => {
+                    cursors = register(mut s, fresh.plans, mut cursors)?
+                    config = fresh.clone()
+                    next = now
+                    first = 0
+                },
+                .Err(_) => std.sys.Stdio.eprintln(r#"{"event":"reload","ok":false,"reason":"unreadable or invalid spec"}"#)
+            }
         }
-        if std.sys.Signals.try_recv(watcher)?.is_some() { break }
-        if !tick(mut s, plans, mut caches, mut scanned_through, watcher, until, grace)? { break }
-        next += ((now - next) / opts.tick_ms + 1) * opts.tick_ms
+        let freed = retire(mut s, mut active, stop)?
+        if freed { s.maintain(opts.retain_attempts)? }
+        if stop && active.is_empty() { break }
+        if !stop && (now >= next || freed) {
+            let tick = now >= next
+            let base = first
+            let control = Control { until }
+            for n in 0..cursors.len() {
+                let i = (base + n) % cursors.len()
+                let before = active.len()
+                scan(mut s, mut active, mut cursors[i], config.plans[i], config.capacity, grace, tick, watcher, mut control)?
+                if before < config.capacity && active.len() == config.capacity { first = (i + 1) % cursors.len() }
+                signal = control.signal
+                if signal.is_none() { signal = std.sys.Signals.try_recv(watcher)? }
+                if signal.is_some() { break }
+            }
+            if signal.is_some() { continue }
+            s.maintain(opts.retain_attempts)?
+            if tick { next += ((now - next) / opts.tick_ms + 1) * opts.tick_ms }
+        }
+        let wait = if stop { 2u64 } else { std.num.min(next, until).saturating_sub(ritual.engine.now().monotonic_ms) }
+        let ms = if active.is_empty() { wait } else { std.num.min(wait, 2) }
+        signal = std.sys.Signals.wait(watcher, .Some(ms * 1000000))?
     }
 }

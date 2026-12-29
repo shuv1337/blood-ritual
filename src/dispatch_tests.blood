@@ -1,5 +1,32 @@
 namespace ritual.daemon
 
+test "daemon queue accepts a bounded FIFO and drains before next tick with a single slot" {
+    provide { std.sys.Host } {
+        let dir = ritual.store.fixture()?
+        defer ritual.store.cleanup(dir)
+        let s = ritual.store.open(dir, false)?
+        defer ritual.store.Store.close(move s)
+        let w = std.sys.Signals.open([.Int, .Term, .Hup])?
+        defer std.sys.SignalWatcher.close(move w)?
+        let anchor = ritual.engine.now().wall_utc_ms - 240100
+        s.advance("batch@r1", anchor - 1)?
+        let errors = Vec.new<ritual.spec.Diagnostic>()
+        let plans = ritual.spec.validate(.{ jobs: [ .{
+            id: "batch", revision: 1, argv: ["/bin/sleep", ".04"],
+            schedule: .Interval { every_ms: 60000, anchor_utc_ms: .Some(anchor) },
+            catch_up: .Bounded(5), overlap: .Queue(2)
+        } ] }, mut errors)
+        assert errors.is_empty()
+        serve(mut s, .{ plans, capacity: 1 }, .{ file: "", command: "daemon", tick_ms: 5000, for_ms: 1000 }, w)?
+        assert s.attempts.len() == 3
+        for i in 0..3u64 {
+            assert s.attempts[i].intended_utc_ms == anchor + i.to_i64() * 60000
+            assert s.attempts[i].state == .Succeeded
+        }
+        assert s.watermarks.get("batch@r1")? >= anchor + 240000
+    }
+}
+
 test "daemon calendar catch-up selects the newest slots across midnight after a year offline" {
     provide { std.sys.MemFs } {
         let job = ritual.spec.JobSpec {
@@ -22,14 +49,12 @@ test "daemon calendar catch-up selects the newest slots across midnight after a 
     }
 }
 
-test "daemon rechecks grace after slow sibling and advances only the in-memory cursor on empty scans" {
+test "daemon starts both siblings within grace and keeps empty scans in memory" {
     provide { std.sys.Host } {
         let dir = ritual.store.fixture()?
         defer ritual.store.cleanup(dir)
         let s = ritual.store.open(dir, false)?
         defer ritual.store.Store.close(move s)
-        let w = std.sys.Signals.open([.Int, .Term])?
-        defer std.sys.SignalWatcher.close(move w)?
         let errors = Vec.new<ritual.spec.Diagnostic>()
         let plans = ritual.spec.validate(.{ jobs: [
             .{ id: "slow", revision: 1, argv: ["/bin/sleep", "0.35"], schedule: .OneShot(1), catch_up: .Latest },
@@ -37,13 +62,19 @@ test "daemon rechecks grace after slow sibling and advances only the in-memory c
             .{ id: "empty", revision: 1, argv: ["/bin/true"], schedule: .Cron("0 0 31 FEB *") }
         ] }, mut errors)
         assert errors.is_empty()
-        let caches: Vec<ritual.schedule.CalendarCache> = [.{}, .{}, .{}]
         let start = ritual.engine.now().wall_utc_ms
         plans[1].pattern = .Once(start)
-        let cursors: Vec<i64> = [0, start - 1, start - 1]
-        assert tick(mut s, plans, mut caches, mut cursors, w, std.u64.MAX, ritual.engine.GraceMs(1000))?
-        assert s.attempts.len() == 1 && s.attempts[0].state == .Succeeded
-        assert cursors[1] >= start + 200 && cursors[2] >= cursors[1]
-        assert !s.watermarks.contains("empty@r1") && s.watermarks.get("late@r1")? == cursors[1]
+        let active = Vec.new<ritual.runner.RunningChild>()
+        defer cleanup(move active)
+        let w = std.sys.Signals.open([.Int, .Term])?
+        defer std.sys.SignalWatcher.close(move w)?
+        let control = Control { until: std.u64.MAX }
+        for plan in plans {
+            let c = Cursor { key: "${plan.job.id}@r1", through: if plan.job.id == "slow" { 0 } else { start - 1 } }
+            scan(mut s, mut active, mut c, plan, 2, ritual.engine.GraceMs(1000), true, w, mut control)?
+            assert c.through >= start
+        }
+        assert active.len() == 2 && s.attempts[1].state == .Running
+        assert !s.watermarks.contains("empty@r1") && s.watermarks.get("late@r1")? >= start
     }
 }

@@ -32,6 +32,8 @@ pub struct JobSpec {
     argv: Vec<str>
     cwd: Option<str> = .None
     env_allowlist: Vec<str> = []
+    env: Map<str, str> = Map.new<str, str>()
+    env_file: EnvFiles = .{}
     timeout_ms: u64 = 60000
     kill_grace_ms: u64 = 150
     misfire_grace_ms: Option<u64> = .None
@@ -44,7 +46,7 @@ pub struct JobSpec {
 
 @derive(std.Json, Eq, Show)
 @std.Json(deny_unknown_fields)
-pub struct JobBundle { jobs: Vec<JobSpec> }
+pub struct JobBundle { jobs: Vec<JobSpec>, max_concurrent: u64 = 8 }
 
 @derive(std.Json, Show)
 pub struct Diagnostic { job_id: str = "", field: str, message: str }
@@ -110,6 +112,7 @@ pub fn validate(bundle: JobBundle, mut errors: Vec<Diagnostic>) -> Vec<Plan> nee
     let ids = Set.new<str>()
     let plans = Vec.new<Plan>()
     if bundle.jobs.is_empty() { errors.push(.{ field: "jobs", message: "empty bundle" }) }
+    if bundle.max_concurrent == 0 { errors.push(.{ field: "max_concurrent", message: "must be positive" }) }
     for job in bundle.jobs {
         if !identifier(job.id, false) { issue(mut errors, job, "id", "expected [A-Za-z0-9_][A-Za-z0-9_.-]*") }
         if !ids.insert(job.id.clone()) { issue(mut errors, job, "id", "duplicate job") }
@@ -129,6 +132,8 @@ pub fn validate(bundle: JobBundle, mut errors: Vec<Diagnostic>) -> Vec<Plan> nee
                 issue(mut errors, job, "env_allowlist", "invalid or duplicate variable name")
             }
         }
+        let values = Map.new<str, str>()
+        overlay(job, mut values) catch { d => errors.push(move d) }
         if job.timeout_ms == 0 { issue(mut errors, job, "timeout_ms", "must be positive") }
         if job.catch_up is .Bounded(0) { issue(mut errors, job, "catch_up.max_runs", "must be positive") }
         if job.overlap is .Queue(0) { issue(mut errors, job, "overlap.max_depth", "must be positive") }

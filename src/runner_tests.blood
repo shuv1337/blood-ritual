@@ -1,5 +1,34 @@
 namespace ritual.runner
 
+test "runner reads private files again at dispatch and discards output even if child echoes environment" {
+    provide { std.sys.Host } {
+        let dir = ritual.store.fixture()?
+        defer ritual.store.cleanup(dir)
+        let s = ritual.store.open(dir, false)?
+        defer ritual.store.Store.close(move s)
+        let w = std.sys.Signals.open([.Int, .Term])?
+        defer std.sys.SignalWatcher.close(move w)?
+        let path = "$dir/values"
+        std.sys.write_text(path, "VALUE=old")?
+        let job = ritual.spec.JobSpec {
+            id: "env", revision: 1, schedule: .OneShot(1), env_file: .{ paths: [path.clone()] },
+            argv: ["/bin/sh", "-c", "echo $$VALUE; echo $$VALUE >&2; test $$VALUE = renewed"]
+        }
+        let errors = Vec.new<ritual.spec.Diagnostic>()
+        assert ritual.spec.validate(.{ jobs: [job.clone()] }, mut errors).len() == 1
+        std.sys.write_text(path, "VALUE=renewed")?
+        let stop = false
+        let a = run(mut s, w, mut stop, std.u64.MAX, job, 1)? ?? fail std.sys.io(.Invalid, "duplicate")
+        assert a.state == .Succeeded && a.stdout_preview.is_empty() && a.stderr_preview.is_empty()
+        std.sys.write_text(path, "renewed")?
+        let b = run(mut s, w, mut stop, std.u64.MAX, job, 2)? ?? fail std.sys.io(.Invalid, "duplicate")
+        assert b.state == .Failed && b.pid.is_none() && b.stderr_preview.contains("line 1")
+        for name in ["commit", "journal"] {
+            assert !std.sys.Fs.read_text("$dir/$name")?.contains("renewed")
+        }
+    }
+}
+
 priv fn once(move argv: Vec<str>, timeout: u64, grace: u64) -> ritual.store.Attempt
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals }
     fails { std.sys.IoError } {
