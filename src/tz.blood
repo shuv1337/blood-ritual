@@ -1,7 +1,7 @@
 namespace ritual.tz
 
 // Whole milliseconds representable by Blood's signed nanosecond Timestamp.
-pub const LIMIT: i64 = 9223372036854
+pub const LIMIT: i64 = 9_223_372_036_854
 pub const DAY_MS: i64 = 86400000
 
 pub fn floor_div(n: i64, unit: i64) -> i64 {
