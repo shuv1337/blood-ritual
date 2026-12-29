@@ -1,0 +1,81 @@
+# Phase 2: durable runs on one host
+
+## What survives a crash
+
+Use a private local directory with a filesystem that honors file locks, atomic rename and sync. Ritual creates the final directory with mode `0700` and its files with `0600` (subject to umask). The parent must exist and be trusted. The final directory component must be a directory, even with trailing slashes. Opens of `daemon.lock`, `journal` and `commit` refuse final-component symlinks.
+
+`run` and `daemon` hold a nonblocking exclusive lock on `daemon.lock`. Only the lock holder writes its PID, removes stale `.commit.blood-tmp-*` and `.journal.blood-tmp-*` files and performs recovery. A stale PID never authorizes a signal or prevents takeover. `status` and `logs` open the lock file read-only and immediately release a successful nonblocking shared probe. Writer activity and PID are advisory. Queries then read the committed journal prefix plus the marker's own final frame, even if another writer has since appended. An interrupted attempt can still appear as `Running` with an idle store until the next writer opens it.
+
+`journal` starts with `ritual-journal-v1`. Each line contains a CRC32, absolute byte offset and one JSON transition or watermark. CRC covers the offset and JSON. The writer appends at the committed end, calls `Fs.sync(.Stable)`, then publishes the last frame to `commit` with `std.sys.write_text` (`Fs.write`: synced sibling file, atomic rename, parent directory sync). Only after success may the in-memory index advance or a claimed job spawn. A failed publish stops the writer; reopen to learn the outcome.
+
+| Interruption | Next exclusive open |
+| --- | --- |
+| Bytes written beyond `commit` | Ignore and truncate the uncommitted suffix, even invalid UTF-8. |
+| Last committed journal line damaged or cut short | Restore it from `commit`. Earlier frame damage, invalid marker or unsupported schema fails closed. |
+| `Claimed` published, before PID recorded | Append `Unknown`. The child may have started. |
+| `Running` published, before terminal record | Append `Unknown`, preserving the recorded PID. A surviving child may still act. |
+| Terminal record published, cursor still old | Re-evaluate the window; the occurrence index rejects a duplicate. |
+
+`job_id@r<revision>@<intended_utc_ms>` is the unique claim key. The attempt ID is the one-based claim number. Registration persists an initial cursor for each enabled revision before dispatch. The daemon samples the wall clock per job and checks `Skip` lateness again at dispatch. It advances an in-memory cursor on empty ticks and writes a watermark after processing candidates. A restart may rescan empty time. Intervals jump to the relevant suffix. Calendar catch-up searches UTC days backward until it finds enough real matches, then dispatches oldest first. The daemon retains at most 100,000 candidates per job per tick, even with a larger `Bounded` setting. Simulation still rejects reports above 100,000 records.
+
+Keep `journal` and `commit` together for offline backup. Stop writers first. Preserve the old directory before changing schema; v1 has no automatic migration, compaction or retry. Replay time and memory grow with history: the process rebuilds the index from the journal and keeps the latest attempt records in memory. The log limit bounds the response. This design is intended for small local histories.
+
+## Storage choice
+
+Both candidates passed a recovery check on Blood 0.0.26 (`5e39bf1d`). We chose the **framed journal** for the small binary and narrow single-writer contract.
+
+- A disposable release probe linked `.Blood` `bsqlite` directly. `Database.open_rw`, `PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL`, a table with integer primary key and text state, 1,000 inserts in one committed transaction, then an uncommitted insert and `Process.exit(0)` before close. Reopening with `open_rw` and `write_tsv("select count(*) from attempts", false, 1)` returned 1,000 with no damage, seven extra WAL bytes, and an extra invalid 4,120-byte frame. The initial WAL was 41,232 bytes. Across 11 fresh databases with seven extra bytes, process start through count and close took **27.083 ms median** (load 4.51). Probe executable: **5,128,152 bytes**. The package provides transaction rollback, typed binds, indexes and checksummed WAL recovery. It also brings catalog admission, WAL/checkpoint and sidecar management; default main-file creation is `0644` before umask.
+- The journal needs one append, a synced last-frame copy and an in-memory key set. The store tests cut eight bytes from a committed claim, overwrite a final line, append binary garbage and damage an interior record. The process test kills a writer after spawn and appends a torn tail. Only the final frame is redundant. Recovery timings below include three transitions per completed job, a torn tail and a durable `Unknown` update; the SQLite probe only counted rows. The two workloads do not establish a database speed ranking.
+
+Revisit `bsqlite` for indexed history, compaction or multiple writers. No project FFI symbols, native glue or extra package dependencies were needed. Blood's `Fs` exposes mode-aware opens, locks, positional writes, truncate and sync; `Process`, `Signals` and `Clock` cover process control and monotonic waits.
+
+## Runner boundary
+
+`argv_command` plus `spawn_io` starts a child in its own process group. `Command.env = .Some(entries)` replaces inheritance even when empty. Captured pipes alternate zero-timeout reads, retaining at most 4,096 bytes each and discarding overflow while continuing to drain. Malformed UTF-8 becomes replacement characters, with the resulting text capped at a character boundary. Output is job-controlled. Ritual never logs the environment or command line as metadata.
+
+`Clock.wall` determines due slots. `Clock.now` drives tick deadlines and timeouts. `Signals.wait` sleeps between ticks. During execution, the runner polls `try_wait`, reads both pipes and sleeps 1 ms on no progress. Timeout, shutdown or expiry sends SIGTERM to the leader, then SIGKILL if still alive after `kill_grace_ms` (default 150 ms). On EPERM, Ritual keeps supervising until exit and records the denial with the final result. This can delay shutdown indefinitely. Spawn errors also appear in the bounded stderr preview.
+
+Use `exec` in wrappers: the owned `IoChild` is aborted on scope exit to reap on errors and kill remaining group members. Detached descendants can escape. Blocking filesystem calls, spawn and OS scheduling can extend a deadline. A hard daemon death cannot guarantee termination of its children or exactly-once external effects.
+
+## Reproduction
+
+Use the pinned release build from [Try it](../README.md#try-it). On Linux with Python 3:
+
+```sh
+tests/lifecycle.sh
+bench/run-bench.sh
+```
+
+The lifecycle test launches disposable commands and checks SIGINT, SIGTERM, SIGKILL, lock contention, live status and restart. The benchmark uses a private `/mnt/data/tmp/blood-ritual-bench-*` directory, checks one-minute load below 4.8 before timing and uses only its own processes. Neither script accesses host schedules.
+
+The comparator is a **synthetic Python interval poller**, with a small JSON validator and a separate JSON-lines recovery fixture. It has no durable claim or equivalent crash guarantees. Interpreter startup is included. These measurements cannot predict native cron or systemd performance.
+
+- New process per `--version`, `validate` and manual `/bin/true` dispatch, 21 samples each. Filesystem caches remain warm. Manual time includes CLI startup, validation and exit; Ritual also creates a fresh private store and commits the lifecycle.
+- Idle daemon at 100 ms ticks, 500 ms warm-up, 2 s observation. Repeat for Ritual supervising `/bin/sleep 5`, with `Running` confirmed at both ends of the sample. RSS/PSS from `smaps_rollup`, context-switch deltas from `status`, CPU time slices from `schedstat` as a wakeup proxy. The host does not expose an exact per-process wakeup counter.
+- Twenty `/bin/true` starts at 251 ms intervals, 10 ms ticks. Jitter is the wall-clock millisecond just after spawn minus intended UTC milliseconds. Ritual's measurement includes the durable claim.
+- Eleven process launches, each with 999 completed attempts and one interrupted `Running` (2,999 events). Fixture creation is outside timing. Ritual opens a writer with `daemon --for-ms 1` and a disabled job. The sample includes validation, torn-tail repair, recovery, the 1 ms daemon window and exit. Both systems record `Unknown` and sync. Throughput divides 1,000 by median elapsed seconds. Percentiles use nearest rank.
+
+## Measurements
+
+2026-12-29, 04:39 PST: AMD Ryzen 9 9900X 12-Core Processor, Linux `7.3.11-2-omarchy` x86_64, Python 3.14.10, Blood 0.0.26 release, **912,744 bytes**. Initial one-minute load 3.74.
+
+| Elapsed milliseconds (median / p95) | Ritual | Synthetic Python |
+| --- | ---: | ---: |
+| `--version` | 0.217 / 0.442 | 15.416 / 16.174 |
+| `validate` | 0.221 / 0.278 | 15.329 / 16.235 |
+| Manual `/bin/true` end to end | 113.415 / 115.075 | 15.628 / 16.274 |
+| Scheduled start minus intended | 31.000 / 36.000 | 5.500 / 10.000 |
+| Recover 1,000 attempts | 37.468 / 38.671 | 29.692 / 31.228 |
+
+| Resource or rate | Ritual | Synthetic Python |
+| --- | ---: | ---: |
+| Idle RSS / PSS (KiB) | 3,136 / 1,037 | 13,064 / 6,083 |
+| CPU slices in 2 s (wakeup proxy) | 20 | 20 |
+| Voluntary / involuntary switches in 2 s | 20 / 0 | 20 / 0 |
+| Recovery (attempts/s) | 26,689 | 33,679 |
+
+**Idle and supervising are different workloads.** Ritual used 20 CPU slices in two seconds idle (10/s), versus 1,902 (951/s) while supervising a quiet child. During supervision it used 3,152 KiB RSS, 1,053 KiB PSS and made 1,901 voluntary and 1 involuntary switch. The 1 ms poll sleep explains why the idle figure does not describe a long job.
+
+**Recovery varies with sync latency.** Across three batches of 11 launches, Ritual medians were 37.468, 36.851 and 37.062 ms (individual samples **36.520–38.671 ms**). Python medians were 29.692, 29.101 and 29.617 ms (**27.606–32.170 ms**). An earlier 04:17 PST run on the 884,664-byte build, when `status` still performed recovery, measured 22.571 ms versus 28.726 ms. The ordering reversed. The entry point also changed, so these are separate observations. Syncs on the recovery path can dominate run-to-run variation; this test does not time individual flushes or establish a fixed ranking.
+
+The 10 ms tick did not bound start latency. Ritual must publish a durable claim before spawn. The fresh-store manual run also pays for store creation and all lifecycle writes.

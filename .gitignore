@@ -1,0 +1,9 @@
+.blood/
+.build/
+target/
+*.log
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*

@@ -1,0 +1,133 @@
+namespace ritual.engine
+
+@derive(Copy, Eq, Show)
+pub struct Tick { wall_utc_ms: i64, monotonic_ms: u64 }
+
+pub fn now() -> Tick needs { std.sys.Clock } {
+    .{
+        wall_utc_ms: ritual.tz.floor_div(std.sys.Clock.wall().ns, 1000000),
+        monotonic_ms: std.sys.Clock.now() / 1000000
+    }
+}
+
+pub struct Run { id: ritual.OccurrenceId, finish_ms: u64 }
+
+pub struct State {
+    plan: ritual.spec.Plan
+    high_water: i64
+    cache: ritual.schedule.CalendarCache = .{}
+    seen: Set<ritual.OccurrenceId> = Set.new<ritual.OccurrenceId>()
+    active: Vec<Run> = []
+    queue: std.VecDeque<ritual.OccurrenceId> = std.VecDeque.new<ritual.OccurrenceId>()
+}
+
+pub type GraceMs = i64 where self >= 0
+
+pub struct Engine {
+    jobs: Vec<State>
+    duration_ms: u64
+    grace_ms: GraceMs = 0
+}
+
+/// Start just before the inclusive first tick.
+pub fn Engine.new(move plans: Vec<ritual.spec.Plan>, from: i64, duration_ms: u64) -> Engine {
+    let jobs = Vec.new<State>()
+    for plan in move plans {
+        jobs.push(.{ plan, high_water: from.saturating_sub(1) })
+    }
+    .{ jobs, duration_ms }
+}
+
+priv fn emit(mut events: Vec<ritual.Event>, tick: Tick, id: ritual.OccurrenceId, outcome: ritual.Outcome) {
+    events.push(.{ id: id.clone(), outcome, wall_utc_ms: tick.wall_utc_ms, monotonic_ms: tick.monotonic_ms })
+}
+
+priv fn start(mut state: State, mut events: Vec<ritual.Event>, tick: Tick, move id: ritual.OccurrenceId, duration: u64) {
+    emit(mut events, tick, id, .Claimed)
+    if duration == 0 {
+        emit(mut events, tick, id, .Completed)
+    } else {
+        state.active.push(.{ id, finish_ms: tick.monotonic_ms.saturating_add(duration) })
+    }
+}
+
+priv fn retire(mut state: State, mut events: Vec<ritual.Event>, tick: Tick, duration: u64) {
+    for run in state.active {
+        if run.finish_ms <= tick.monotonic_ms { emit(mut events, tick, run.id, .Completed) }
+    }
+    state.active.retain { run => run.finish_ms > tick.monotonic_ms }
+    while state.active.is_empty() {
+        let .Some(id) = state.queue.pop_front() else { break }
+        start(mut state, mut events, tick, move id, duration)
+    }
+}
+
+priv fn dispatch(mut state: State, mut events: Vec<ritual.Event>, tick: Tick, move id: ritual.OccurrenceId, duration: u64) {
+    if state.active.is_empty() || state.plan.job.overlap == .Allow {
+        start(mut state, mut events, tick, move id, duration)
+    } else if state.plan.job.overlap is .Queue(depth) {
+        if state.queue.len() < depth {
+            emit(mut events, tick, id, .Queued)
+            state.queue.push_back(move id)
+        } else {
+            emit(mut events, tick, id, .DroppedQueueFull)
+        }
+    } else {
+        emit(mut events, tick, id, .SkippedOverlap)
+    }
+}
+
+pub fn keep(job: ritual.spec.JobSpec, remaining: u64, lateness: i64, grace_ms: GraceMs) -> bool {
+    match job.catch_up {
+        .Skip => remaining == 1 && lateness.to_u64() <= (job.misfire_grace_ms ?? grace_ms.to_u64()),
+        .Latest => remaining == 1,
+        .Bounded(max_runs) => remaining <= max_runs
+    }
+}
+
+priv fn process(mut state: State, slots: Vec<ritual.schedule.Slot>, mut events: Vec<ritual.Event>, tick: Tick, duration: u64, grace_ms: GraceMs) {
+    retire(mut state, mut events, tick, duration)
+    state.high_water = std.num.max(state.high_water, tick.wall_utc_ms)
+    let remaining = 0u64
+    for slot in slots {
+        if !slot.skipped_gap { remaining += 1 }
+    }
+    for slot in slots {
+        let id = ritual.identity(state.plan.job, slot.ms)
+        if !state.seen.insert(id.clone()) {
+            if !slot.skipped_gap { remaining -= 1 }
+            continue
+        }
+        if slot.skipped_gap {
+            emit(mut events, tick, id, .SkippedDstGap)
+            continue
+        }
+        let selected = keep(state.plan.job, remaining, tick.wall_utc_ms.saturating_sub(slot.ms), grace_ms)
+        remaining -= 1
+        if selected {
+            dispatch(mut state, mut events, tick, move id, duration)
+        } else {
+            emit(mut events, tick, id, .SkippedCatchUp)
+        }
+    }
+}
+
+/// Check the whole window before advancing any job. Only calendar caches
+/// can change if the caller needs to retry with a smaller window.
+pub fn Engine.tick(mut engine: Engine, tick: Tick) -> Vec<ritual.Event> fails { ritual.schedule.WindowTooLarge } {
+    let windows = Vec.new<Vec<ritual.schedule.Slot>>()
+    let budget = 100000u64
+    for state in mut engine.jobs {
+        let cache = std.mem.replace(mut state.cache, ritual.schedule.CalendarCache {})
+        let slots = ritual.schedule.due(state.plan, mut cache, state.high_water, tick.wall_utc_ms, budget)?
+        state.cache = move cache
+        budget -= slots.len()
+        windows.push(move slots)
+    }
+    let events = Vec.new<ritual.Event>()
+    for i in 0..engine.jobs.len() {
+        process(mut engine.jobs[i], windows[i], mut events, tick, engine.duration_ms, engine.grace_ms)
+    }
+    events.sort_by { a, b => ritual.compare(a, b) }
+    events
+}

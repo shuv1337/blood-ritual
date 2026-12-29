@@ -1,0 +1,29 @@
+namespace ritual.spec
+
+test "spec strict JSON and bundle round trip" {
+    let one = decode(r#"{"id":"a","revision":2,"schedule":{"type":"Interval","every_ms":5},"argv":["echo"],"catch_up":{"Bounded":{"max_runs":2}}}"#)?
+    assert decode(std.json.encode(one))? == one
+    assert one.jobs[0].enabled
+    assert one.jobs[0].kill_grace_ms == 150
+    one.jobs[0].kill_grace_ms = 0
+    assert decode(std.json.encode(one))?.jobs[0].kill_grace_ms == 0
+    assert ritual.identity(one.jobs[0], -5).key() == "a@r2@-5"
+    assert (try decode(r#"{"jobs":[],"typo":0}"#)).is_err()
+    provide { std.sys.MemFs } {
+        let errors = Vec.new<Diagnostic>()
+        assert validate(one, mut errors).len() == 1
+        assert errors.is_empty()
+    }
+}
+
+test "spec aggregates errors and refuses partial bundles" {
+    provide { std.sys.MemFs } {
+        let job = JobSpec {
+            id: "@", revision: 0, argv: [], timezone: "../unknown", schedule: .Interval { every_ms: 0 },
+            catch_up: .Bounded(0), overlap: .Queue(0), timeout_ms: 0, env_allowlist: ["2bad"]
+        }
+        let errors = Vec.new<Diagnostic>()
+        assert validate(.{ jobs: [job.clone(), JobSpec { schedule: .Cron("bad"), ..job }] }, mut errors).is_empty()
+        assert errors.len() == 19
+    }
+}

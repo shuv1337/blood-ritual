@@ -1,0 +1,273 @@
+namespace ritual.store
+
+pub const CAP: u64 = 4096
+priv const HEADER: str = "ritual-journal-v1\n"
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum State { Claimed, Running, Succeeded, Failed, TimedOut, Cancelled, Unknown }
+
+pub fn State.name(state: State) -> str {
+    let text = std.json.encode(state)
+    text[1..text.len()-1].clone()
+}
+
+@derive(std.Json)
+pub struct Attempt {
+    attempt_id: u64
+    occurrence_id: str
+    job_id: str
+    revision: u64
+    intended_utc_ms: i64
+    state: State
+    pid: Option<u32> = .None
+    started_utc_ms: Option<i64> = .None
+    finished_utc_ms: Option<i64> = .None
+    exit_code: Option<u8> = .None
+    signal: Option<u8> = .None
+    stdout_preview: str = ""
+    stderr_preview: str = ""
+    stdout_truncated: bool = false
+    stderr_truncated: bool = false
+}
+
+@derive(std.Json)
+priv enum Record {
+    Transition(Attempt)
+    Watermark { key: str, through: i64 }
+}
+
+pub struct Store {
+    priv lock: Option<std.os.Fd>
+    priv writer: bool
+    priv writer_active: bool = false
+    priv dir: str
+    priv end: u64
+    priv keys: Set<str> = Set.new<str>()
+    attempts: Vec<Attempt> = []
+    watermarks: Map<str, i64> = Map.new<str, i64>()
+}
+
+priv fn invalid() -> std.sys.IoError {
+    std.sys.io(.Invalid, "invalid journal, commit marker or schema")
+}
+
+/// Keep this descriptor open for the entire writer lifetime. Never replace
+/// the inode bearing the lock (including when refreshing the PID).
+priv fn lock_file(dir: str, query: bool) -> Option<std.os.Fd> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !query && !std.sys.Fs.exists(dir)? {
+        std.sys.Fs.create_dir_mode(dir, 0o700) catch {
+            e => { if e.kind != .Exists { fail e } }
+        }
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(dir) ?? ""))?
+    }
+    let info = std.sys.Fs.stat(dir)?
+    if info.kind != .Dir || (info.mode & 0o077) != 0 {
+        fail std.sys.io(.Denied, "use a private 0700 state directory")
+    }
+    if query {
+        // Offline backups need only journal and commit. Never create a lock on inspection.
+        let fd = std.sys.Fs.open("$dir/daemon.lock", .ReadNonBlockNoFollow) catch {
+            e => { if e.kind == .NotFound { return .None }; fail e }
+        }
+        return .Some(move fd)
+    }
+    .Some(std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$dir/daemon.lock"), .ReadWriteCreateNoFollow, 0o600)?)
+}
+
+// Probe with a shared lock so two queries never mistake each other for a
+// writer. Release it before reading even the first byte of the snapshot.
+priv fn probe(fd: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lock(fd, .SharedNonBlocking) catch {
+        e => { if e.kind == .WouldBlock { return true }; fail e }
+    }
+    std.sys.Fs.lock(fd, .Unlock)?
+    false
+}
+
+priv fn acquire(fd: std.os.Fd, dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    // Allow a concurrent reader to finish its brief shared probe.
+    let retries = 10u64
+    loop {
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch {
+            e => {
+                if e.kind != .WouldBlock { fail e }
+                if retries == 0 { fail std.sys.io(.WouldBlock, "state directory already locked") }
+                retries -= 1
+                std.sys.Clock.sleep(std.time.millis(5))
+                continue
+            }
+        }
+        break
+    }
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.kind == .File && (entry.name.starts_with(".commit.blood-tmp-") || entry.name.starts_with(".journal.blood-tmp-")) {
+            std.sys.Fs.remove("$dir/${entry.name}")?
+        }
+    }
+    std.sys.Fs.truncate(fd, 0)?
+    let _ = std.sys.Fs.write_at(fd, 0, "${std.sys.Process.pid()}\n")?
+}
+
+// A frame's CRC covers its absolute position and JSON. An atomic, durable
+// copy of the last committed frame doubles as a repair source and read cut.
+priv fn frame(at: u64, record: Record) -> str {
+    let body = "$at\t${std.json.encode(record)}"
+    "${std.hash.crc32(body)}\t$body\n"
+}
+
+priv fn unpack(line: str) -> (u64, Record) fails { std.sys.IoError } {
+    if !line.ends_with("\n") { fail invalid() }
+    let content = line[0..line.len()-1].clone()
+    let fields = content.split("\t")
+    if fields.len() != 3 { fail invalid() }
+    let body = line[fields[0].len()+1..line.len()-1]
+    if fields[0] != "${std.hash.crc32(body)}" { fail invalid() }
+    let at = std.num.parse_u64(fields[1]) ?? fail invalid()
+    let event = std.json.decode<Record>(fields[2]) ?? fail invalid()
+    (at, event)
+}
+
+priv fn apply(mut s: Store, move record: Record) fails { std.sys.IoError } {
+    match move record {
+        .Watermark { key, through } => { s.watermarks.insert(move key, through) },
+        .Transition(a) => {
+            if a.state == .Claimed {
+                if a.attempt_id != s.attempts.len() + 1 || !s.keys.insert(a.occurrence_id.clone()) { fail invalid() }
+                s.attempts.push(move a)
+            } else {
+                if a.attempt_id == 0 || a.attempt_id > s.attempts.len() { fail invalid() }
+                let i = a.attempt_id - 1
+                if s.attempts[i].occurrence_id != a.occurrence_id { fail invalid() }
+                s.attempts[i] = move a
+            }
+        }
+    }
+}
+
+priv fn commit(mut s: Store, move record: Record) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !s.writer { fail std.sys.io(.Denied, "read-only snapshot") }
+    let line = frame(s.end, record)
+    let fd = std.sys.Fs.open("${s.dir}/journal", .ReadWriteNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = std.sys.Fs.write_at(fd, s.end, line)?
+    std.sys.Fs.sync(fd, .Stable)?
+    std.sys.write_text("${s.dir}/commit", line)?
+    s.end += line.len()
+    apply(mut s, move record)?
+}
+
+pub fn Store.claim(mut s: Store, id: ritual.OccurrenceId) -> Option<Attempt>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.keys.contains(id.key()) { return .None }
+    let a = Attempt {
+        attempt_id: s.attempts.len() + 1, occurrence_id: id.key(), job_id: id.job_id.clone(),
+        revision: id.schedule_revision, intended_utc_ms: id.intended_instant_utc_ms, state: .Claimed
+    }
+    commit(mut s, .Transition(a.clone()))?
+    .Some(a)
+}
+
+pub fn Store.update(mut s: Store, a: Attempt) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if a.attempt_id == 0 || a.attempt_id > s.attempts.len() { fail invalid() }
+    let old = s.attempts[a.attempt_id - 1]
+    if old.occurrence_id != a.occurrence_id || (old.state != .Claimed && old.state != .Running)
+        || a.state == .Claimed || (a.state == .Running && old.state != .Claimed)
+        || a.stdout_preview.len() > CAP || a.stderr_preview.len() > CAP { fail invalid() }
+    commit(mut s, .Transition(a.clone()))?
+}
+
+pub fn Store.advance(mut s: Store, key: str, through: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.watermarks.get_cloned(key) is .Some(last) {
+        if through <= last { return }
+    }
+    commit(mut s, .Watermark { key: key.clone(), through })?
+}
+
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
+    let Store { lock, .. } = move s
+    match move lock { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => {} }
+}
+
+pub fn Store.busy(s: Store) -> bool { s.writer_active }
+
+pub fn Store.writer_pid(s: Store) -> Option<u64> needs { std.sys.Fs } {
+    if !s.writer_active { return .None }
+    let .Some(fd) = s.lock else { return .None }
+    let buf = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, 32, mut buf) ?? return .None
+    let text = std.bytes.Bytes.into_str(move buf) ?? return .None
+    let pid = std.num.parse_u64(text.trim()) ?? return .None
+    .Some(pid)
+}
+
+pub fn open(path: str, query: bool) -> Store
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let end = path.len()
+    while end > 1 {
+        if path.byte(end - 1) == 47 { end -= 1 }
+        else if path.byte(end - 1) == 46 && path.byte(end - 2) == 47 { end -= 1 }
+        else { break }
+    }
+    let dir = path[0..end].clone()
+    let s = Store { lock: lock_file(dir, query)?, writer: !query, dir: dir.clone(), end: 0 }
+    errdefer Store.close(move s)
+    if s.lock is .Some(fd) {
+        if query { s.writer_active = probe(fd)? } else { acquire(fd, dir)? }
+    }
+    load(mut s, dir, !query)?
+    s
+}
+
+/// Only the lock holder repairs or recovers. A concurrent reader uses the
+/// prefix ending *before* the marker, then the marker's own final frame.
+priv fn load(mut s: Store, dir: str, writer: bool) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let path = "$dir/journal"
+    let marker = "$dir/commit"
+    if writer && !std.sys.Fs.exists(marker)? {
+        if std.sys.Fs.exists(path)? {
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, HEADER.len())?
+            if (std.bytes.Bytes.into_str(move bytes) ?? fail invalid()) != HEADER { fail invalid() }
+        }
+        std.sys.write_text(path, HEADER)?
+        std.sys.write_text(marker, HEADER)?
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(marker, std.sys.MAX_FILE_LEN)?
+    let tip = std.bytes.Bytes.into_str(move bytes) ?? fail invalid()
+    let cut = if tip == HEADER { 0u64 } else { unpack(tip)?.0 }
+    if tip != HEADER && cut < HEADER.len() { fail invalid() }
+    let fd = std.sys.Fs.open(path, if writer { .ReadWriteNoFollow } else { .ReadNonBlockNoFollow })?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    if size < cut { fail invalid() }
+    let prefix = std.sys.Fs.read_exact_at(fd, 0, cut)?
+    let buf = std.bytes.Bytes.from_vec(move prefix)
+    buf.push_str(tip)
+    let text = std.bytes.Bytes.into_str(move buf) ?? fail invalid()
+    if !text.starts_with(HEADER) { fail invalid() }
+    s.end = text.len()
+    let at = HEADER.len()
+    while at < text.len() {
+        let stop = std.bytes.find_byte(text, at, text.len(), 10)
+        if stop == text.len() { fail invalid() }
+        let (offset, event) = unpack(text[at..stop+1])?
+        if offset != at { fail invalid() }
+        apply(mut s, move event)?
+        at = stop + 1
+    }
+    if writer {
+        if size != s.end || std.sys.Fs.read_exact_at(fd, cut, tip.len())? != std.bytes.of_str(tip) {
+            let _ = std.sys.Fs.write_at(fd, cut, tip)?
+            std.sys.Fs.truncate(fd, s.end)?
+            std.sys.Fs.sync(fd, .Stable)?
+        }
+        for i in 0..s.attempts.len() {
+            let state = s.attempts[i].state
+            if state == .Claimed || state == .Running {
+                let a = s.attempts[i].clone()
+                a.state = .Unknown
+                a.finished_utc_ms = .Some(ritual.engine.now().wall_utc_ms)
+                s.update(a)?
+            }
+        }
+    }
+}
