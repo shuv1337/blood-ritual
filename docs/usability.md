@@ -18,11 +18,13 @@ Cron accepts lists, ranges, steps, English three-letter names, `@hourly`, `@dail
 
 | `catch_up` | Eligible matches since the last scan |
 |---|---|
-| `"Skip"` (default) | Only the newest real match, within `misfire_grace_ms` at dispatch. |
+| `"Skip"` (default) | Only the newest real match, within `misfire_grace_ms` at dispatch (default: one daemon tick). |
 | `"Latest"` | The newest real match, regardless of lateness. |
 | `{"Bounded":{"max_runs":2}}` | The newest two real matches in chronological order, regardless of lateness. The daemon caps this at 100,000 per job per tick. |
 
-The foreground daemon defaults to 1,000 ms ticks and one tick of grace. New repeating jobs start at registration. Past one-shots follow `catch_up`. A positive `--for-ms` sets a deadline. Without it, send SIGINT or SIGTERM to stop. A deadline can expire while the runner waits for a child to exit.
+The daemon runs jobs one at a time. If a slow job delays a `Skip` run past its grace period, the daemon drops that run. The schedule watermark advances, but the journal has no attempt for that run. Raise `misfire_grace_ms` or set `"catch_up": "Latest"` to run the newest match regardless of delay.
+
+The foreground daemon defaults to 1,000 ms ticks. New repeating jobs start at registration. Past one-shots follow `catch_up`. A positive `--for-ms` sets a deadline. Without it, send SIGINT or SIGTERM to stop. A deadline can expire while the runner waits for a child to exit.
 
 ## Inspect a plan
 

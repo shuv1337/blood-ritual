@@ -42,6 +42,25 @@ test "daemon bounded CLI restart does not repeat one-shot, status and filtered l
     }
 }
 
+test "store backup without daemon.lock supports status and logs without writes" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let dir = ritual.store.fixture()?
+            defer ritual.store.cleanup(dir)
+            {
+                let s = ritual.store.open(dir, false)?
+                defer ritual.store.Store.close(move s)
+                assert s.claim(.{ job_id: "saved", schedule_revision: 1, intended_instant_utc_ms: 0 })?.is_some()
+            }
+            std.sys.Fs.remove("$dir/daemon.lock")?
+            let status = std.json.decode<ritual.daemon.Status>(captured(["status", "--state-dir", dir.clone()])?)?
+            assert !status.writer_active && status.writer_pid.is_none() && status.counts.get("Claimed")? == 1
+            let rows = std.json.decode<Vec<ritual.store.Attempt>>(captured(["logs", "--state-dir", dir.clone()])?)?
+            assert rows.len() == 1 && rows[0].state == .Claimed && !std.sys.Fs.exists("$dir/daemon.lock")?
+        }
+    }
+}
+
 test "daemon deadline cancels active child, status reports stale claim after restart" {
     provide { std.sys.Host } {
         provide { std.sys.Stdio.Capture } {

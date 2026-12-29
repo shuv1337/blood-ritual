@@ -57,6 +57,7 @@ test "store refuses symlinked directories and each symlinked store file" {
         assert can_open("$state///")
         std.sys.Fs.symlink(state, "$dir/link")?
         assert !can_open("$dir/link") && !can_open("$dir/link///")
+        assert !can_open("$dir/link/.") && !can_open("$dir/link/./")
         for name in ["daemon.lock", "commit", "journal"] {
             let path = "$state/$name"
             std.sys.Fs.rename(path, "$dir/original")?

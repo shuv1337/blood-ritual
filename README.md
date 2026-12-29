@@ -8,7 +8,7 @@
 Try `next` to see both 1:30 a.m. runs when the clocks fall back.
 
 <img alt="Blood 0.0.26" src="https://img.shields.io/badge/Blood-0.0.26-c4281c?style=flat-square&amp;labelColor=1a0506"> <img alt="Pure Blood · Zero FFI" src="https://img.shields.io/badge/Pure%20Blood-Zero%20FFI-c4281c?style=flat-square&amp;labelColor=1a0506"> <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-c4281c?style=flat-square&amp;labelColor=1a0506"></a><br>
-<img alt="39 tests" src="https://img.shields.io/badge/tests-39-c4281c?style=flat-square&amp;labelColor=1a0506"> <img alt="Release binary: 912,744 bytes" src="https://img.shields.io/badge/release-912%2C744%20bytes-c4281c?style=flat-square&amp;labelColor=1a0506"> <img alt="Idle PSS: 1,037 KiB" src="https://img.shields.io/badge/idle%20PSS-1%2C037%20KiB-c4281c?style=flat-square&amp;labelColor=1a0506">
+<img alt="40 tests" src="https://img.shields.io/badge/tests-40-c4281c?style=flat-square&amp;labelColor=1a0506"> <img alt="Release binary: 913,512 bytes" src="https://img.shields.io/badge/release-913%2C512%20bytes-c4281c?style=flat-square&amp;labelColor=1a0506"> <img alt="Idle PSS: 1,037 KiB" src="https://img.shields.io/badge/idle%20PSS-1%2C037%20KiB-c4281c?style=flat-square&amp;labelColor=1a0506">
 
 [What you get](#what-you-get) · [Numbers](#numbers) · [Try it](#try-it) · [Architecture](#architecture) · [Trust boundaries](#contracts--trust-boundaries) · [What works](#what-works) · [Limits](#what-doesnt-yet)
 
@@ -193,7 +193,7 @@ Only the two writer commands can reach the child process.
 
 | Today | Evidence |
 |---|---|
-| One host, one user, isolated Linux x86-64 runs | 39 Blood tests and a release build |
+| One host, one user, isolated Linux x86-64 runs | 40 Blood tests and a release build |
 | Cron, intervals, one-shots and clock changes | [Calendar cases](src/schedule_tests.blood), [simulation properties](src/engine_tests.blood) and [dispatch regressions](src/dispatch_tests.blood) |
 | Private state and inspection during execution | [Store tests](src/store_tests.blood) and [process lifecycle](tests/lifecycle.sh) |
 | Signal-aware shutdown and restart | SIGINT and SIGTERM recorded `Cancelled`; SIGKILL recovered as `Unknown`. No replay in any case. |
@@ -202,7 +202,7 @@ Only the two writer commands can reach the child process.
 
 | Limit | Consequence |
 |---|---|
-| Serial execution | A slow child delays later jobs. Parallel overlap and queues are simulation features. |
+| Serial execution | If a slow job delays a later `Skip` run beyond `misfire_grace_ms` (default: one tick), the daemon drops it without recording an attempt in the journal. Raise `misfire_grace_ms` or set `"catch_up": "Latest"`. Parallel overlap and queues are simulation features. |
 | Growing journal | Startup and queries replay history. No compaction, retention policy or automatic migration. |
 | External side effects | No exactly-once guarantee or automatic retry of uncertain work. |
 | Deployment | No production cron/systemd migration, service installer, RPC/MCP endpoint or cross-host coordination. Other platforms remain unverified. |
