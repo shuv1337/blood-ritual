@@ -32,18 +32,22 @@ priv fn render(report: Report, command: str, json: bool) -> str {
     out
 }
 
-priv fn run(opts: ritual.cli.Options) -> Report needs { std.sys.Fs } {
-    let text = std.sys.Fs.read_text(opts.file) ?? return .{
+priv fn read_plans(opts: ritual.cli.Options) -> Vec<ritual.spec.Plan> needs { std.sys.Fs } fails { Report } {
+    let text = std.sys.Fs.read_text(opts.file) ?? fail Report {
         ok: false, diagnostics: [.{ field: "file", message: "cannot read UTF-8 file ${opts.file}" }]
     }
     let bundle = try { ritual.spec.decode(text)? } catch {
         std.json.Bad { at, field, expected, found } => {
-            return .{ ok: false, diagnostics: [.{ field: field ?? "json", message: "byte $at: expected $expected, found $found" }] }
+            fail Report { ok: false, diagnostics: [.{ field: field ?? "json", message: "byte $at: expected $expected, found $found" }] }
         }
     }
     let diagnostics = Vec.new<ritual.spec.Diagnostic>()
     let plans = ritual.spec.validate(bundle, mut diagnostics)
-    if !diagnostics.is_empty() { return .{ ok: false, diagnostics } }
+    if !diagnostics.is_empty() { fail Report { ok: false, diagnostics } }
+    plans
+}
+
+priv fn run(opts: ritual.cli.Options, move plans: Vec<ritual.spec.Plan>) -> Report {
     let jobs = plans.len()
     let events: Vec<Event> = try {
         match opts.command {
@@ -59,7 +63,60 @@ priv fn run(opts: ritual.cli.Options) -> Report needs { std.sys.Fs } {
     .{ ok: true, jobs, events }
 }
 
-pub fn execute(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn attempt_text(a: ritual.store.Attempt) -> str {
+    let out = "#${a.attempt_id}\t${a.occurrence_id}\t${a.state.name()}"
+    if a.exit_code is .Some(code) { out.push("\texit=$code") }
+    if a.signal is .Some(sig) { out.push("\tsignal=$sig") }
+    for (label, text, truncated) in [("stdout", a.stdout_preview.clone(), a.stdout_truncated),
+                                     ("stderr", a.stderr_preview.clone(), a.stderr_truncated)] {
+        if !text.is_empty() {
+            out.push("\n  $label: ${std.json.encode(text)}")
+            if truncated { out.push(" [truncated]") }
+        }
+    }
+    out.push("\n")
+    out
+}
+
+priv fn durable(opts: ritual.cli.Options, plans: Vec<ritual.spec.Plan>, json: bool) -> (str, u8)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals } fails { std.sys.IoError } {
+    let query = opts.command == "logs" || opts.command == "status"
+    let s = ritual.store.open(opts.state_dir, query)?
+    defer ritual.store.Store.close(move s)
+    if opts.command == "logs" {
+        let rows = ritual.daemon.recent(s, opts.job, opts.limit)
+        if json { return ("${std.json.encode(rows)}\n", 0) }
+        let text = ""
+        for a in rows { text.push(attempt_text(a)) }
+        if rows.is_empty() { text.push("No attempts\n") }
+        return (text, 0)
+    }
+    if !query {
+        let watcher = std.sys.Signals.open([.Int, .Term])?
+        defer std.sys.SignalWatcher.close(move watcher)?
+        if opts.command == "run" {
+            for p in plans {
+                if !p.job.enabled || p.job.id != opts.job { continue }
+                let stop = false
+                let now = ritual.engine.now().wall_utc_ms
+                let a = ritual.runner.run(mut s, watcher, mut stop, std.u64.MAX, p.job, now)?
+                    ?? fail std.sys.io(.Exists, "occurrence already claimed")
+                let text = if json { "${std.json.encode(a)}\n" } else { attempt_text(a) }
+                return (text, if a.state == .Succeeded { 0u8 } else { 1u8 })
+            }
+            fail std.sys.io(.NotFound, "unknown or disabled job")
+        }
+        ritual.daemon.serve(mut s, plans, opts, watcher)?
+    }
+    let status = ritual.daemon.status(s, opts.state_dir, s.busy())
+    if json { return ("${std.json.encode(status)}\n", 0) }
+    let text = "Store v${status.schema}: "
+    if status.writer_active { text.push("active (PID ${status.writer_pid ?? 0})") } else { text.push("idle") }
+    text.push("\nAttempts: ${std.json.encode(status.counts)}\nWatermarks: ${std.json.encode(status.watermarks)}\n")
+    (text, 0)
+}
+
+pub fn execute(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Signals } fails { std.sys.IoError } {
     if args.len() == 1 && args[0] == "--help" { std.sys.Stdio.write_out(ritual.cli.HELP)?; return 0 }
     if args.len() == 1 && args[0] == "--version" { std.sys.Stdio.write_out("ritual 0.1.0\n")?; return 0 }
     let json = args.contains("--json")
@@ -69,12 +126,28 @@ pub fn execute(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.
             return 2
         }
     }
-    let report = run(opts)
+    let plans: Vec<ritual.spec.Plan> = if opts.command == "status" || opts.command == "logs" { [] } else {
+        read_plans(opts) catch {
+            report => { std.sys.Stdio.write_out(render(report, opts.command, json))?; return 1 }
+        }
+    }
+    if !opts.state_dir.is_empty() {
+        let (text, code) = durable(opts, plans, json) catch {
+            e => {
+                let error = ritual.spec.Diagnostic { field: opts.command.clone(), message: "$e" }
+                std.sys.Stdio.write_out(render(.{ ok: false, diagnostics: [error] }, opts.command, json))?
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out(text)?
+        return code
+    }
+    let report = run(opts, move plans)
     std.sys.Stdio.write_out(render(report, opts.command, json))?
     if report.ok { 0 } else { 1 }
 }
 
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Signals } {
     try { execute(std.os.args())? } catch {
         e => { std.sys.Stdio.eprintln("ritual: $e"); 1 }
     }

@@ -41,6 +41,12 @@ test "cron ranges step from their lower bound and end on Sunday" {
     assert c.minutes == 0x492 && c.weekdays == 0x7f
     let .Some(weekend) = parse("0 0 * * FRI-SUN") else { assert false; return }
     assert weekend.weekdays == 0x61
+    let .Some(pair) = parse("0 0 * * SAT-SUN") else { assert false; return }
+    assert pair.weekdays == 0x41
+    for expr in ["0 0 * * SUN-SUN", "0 0 * * 0-SUN"] {
+        let .Some(sunday) = parse(expr) else { assert false; return }
+        assert sunday.weekdays == 0x01
+    }
 }
 
 test "cron rejects malformed fields" {
