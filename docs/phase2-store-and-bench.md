@@ -39,22 +39,89 @@ Revisit `bsqlite` for indexed history, compaction or multiple writers. No projec
 
 `argv_command` plus `spawn_io` starts a child in its own process group. `Command.env = .Some(entries)` replaces inheritance even when empty. Captured pipes alternate zero-timeout reads, retaining at most 4,096 bytes each and discarding overflow while continuing to drain. Malformed UTF-8 becomes replacement characters, with the resulting text capped at a character boundary. Output is job-controlled. Ritual never logs the environment or command line as metadata.
 
-`Clock.wall` determines due slots. `Clock.now` drives tick deadlines and timeouts. The daemon polls each active handle with a fixed pipe-read budget and waits up to 2 ms between passes, or until the next tick when idle. Jobs with `env` or `env_file` entries suppress output previews. Timeout, shutdown or expiry sends SIGTERM to the process group, then SIGKILL if still alive after `kill_grace_ms` (default 150 ms). Blood 0.0.26 limits `Process.kill` to positive PIDs, so Ritual uses `/bin/kill` with literal arguments and an empty environment for group delivery. If that fails it signals the leader and relies on group cleanup. On EPERM, Ritual keeps supervising until exit and records the denial with the final result. This can delay shutdown indefinitely.
+`Clock.wall` determines due slots. `Clock.now` drives tick deadlines and timeouts. The daemon waits until the nearest known wall-clock occurrence, the next periodic tick, a signal or shutdown, whichever comes first. A deadline scan starts a new periodic wait, so the old tick grid does not cause a second immediate wake. The periodic tick still bounds wall-clock rechecks and remains the default misfire grace. Saturated schedules retry on retirement or a tick; they do not arm an already-passed deadline. Active children still get a fixed pipe-read budget and waits of at most 2 ms. Jobs with `env` or `env_file` entries suppress output previews. Timeout, shutdown or expiry sends SIGTERM to the process group, then SIGKILL if still alive after `kill_grace_ms` (default 150 ms). Blood 0.0.26 limits `Process.kill` to positive PIDs, so Ritual uses `/bin/kill` with literal arguments and an empty environment for group delivery. If that fails it signals the leader and relies on group cleanup. On EPERM, Ritual keeps supervising until exit and records the denial with the final result. This can delay shutdown indefinitely.
 
 Use `exec` in wrappers: the owned `IoChild` is aborted on scope exit to reap on errors and kill remaining group members. Detached descendants can escape. Blocking filesystem calls, spawn and OS scheduling can extend a deadline. A hard daemon death cannot guarantee termination of its children or exactly-once external effects.
 
 ## Reproduction
 
-Use the pinned release build from [Try it](../README.md#try-it). On Linux with Python 3:
+Use the Blood 0.0.26 release build from [Try it](../README.md#try-it). On Linux with Python 3, IANA zoneinfo and util-linux (`findmnt`; `lsblk` for storage metadata):
 
 ```sh
 tests/lifecycle.sh
-bench/run-bench.sh
+bench/run-bench.sh > results.json
 ```
 
-The lifecycle test launches disposable commands and checks SIGINT, SIGTERM, SIGKILL, lock contention, live status and restart. The benchmark uses a private `/mnt/data/tmp/blood-ritual-bench-*` directory, checks one-minute load below 4.8 before timing and uses only its own processes. Neither script accesses host schedules.
+The harness waits for one-minute load below 4.8 before each timed window. It uses a private `/mnt/data/tmp/blood-ritual-bench-*` directory and its own disposable processes. `RITUAL_BIN` overrides the default release executable. To include the fixed-tick control, set `RITUAL_BASELINE` to the release executable from tag `v0.2.0` (`948970d`). To repeat the historical manual-run workload with the durable comparator on the same filesystem, set `RITUAL_V010` to the executable from tag `v0.1.0` (`53d3f4e`). The harness records hashes of the supplied artifacts. `strace` enables a separate syscall profile. Node, when installed, adds launch and validation measurements.
 
-The comparator is a **synthetic Python interval poller**, with a small JSON validator and a separate JSON-lines recovery fixture. It has no durable claim or equivalent crash guarantees. Interpreter startup is included. These measurements cannot predict native cron or systemd performance.
+### Matched workloads
+
+- **Fresh CLI process, warm filesystem.** Launches include interpreter startup where applicable, argument parsing, output serialization and exit. Run `--version` and strict validation of the same one-job JSON schema, named and stepped cron fields, and `America/Los_Angeles` zone. Before timing, each CLI must accept the same fixture and reject all eight malformed or invalid variants. Python uses system `zoneinfo`; Node uses its built-in `Intl` timezone data. The references cover the exercised schema, not Ritual's environment-file and other deployment features.
+- **DST throughput.** Each process calculates and outputs the same 1,000 JSON events from January 1, 2026 UTC for `30 1-2 * JAN-DEC/1 *`, with `Skip` for gaps and `Both` for folds. The harness compares every row and independently checks the skipped spring slot and the two fall 01:30 slots. Matches/s divides 1,000 by median end-to-end time; it includes startup, validation and JSON, so it is not an isolated engine microbenchmark.
+- **Idle daemon.** Each manages the same nine cron jobs in nine zones, six repeating intervals and two one-shots, all enabled with no occurrence due in the measurement window. The harness waits for durable registration of all 17, lets the processes settle for 500 ms, samples RSS and PSS from `smaps_rollup`, and measures context switches and CPU slices over two seconds. CPU slices are a wakeup proxy. There are three independent daemon measurements per implementation.
+- **Compacted reads.** Seed 10,000 successful synthetic attempts, with three journal frames each, then compact with Ritual to 5,000. Both CLIs read the exact same packed snapshot and verify its envelope and checksum before returning the full status or the same 20 recent logs. Compaction and fixture creation are outside timing.
+- **Durable manual run and recovery.** Both CLIs use a private directory, an exclusive writer lock and the same checksummed v1 frames. For each claim, `Running` PID, and terminal record they sync the journal, sync a sibling marker, atomically rename it over `commit`, and sync the directory. Both spawn the same `/bin/true` with null stdin, captured pipes and a new process group. Measure a fresh store and an already-initialized empty store separately. The traced profile is separate from elapsed timings. Recovery starts from the same 1,000-attempt fixture: 998 completed, one `Claimed`, one `Running`, and a damaged last journal frame plus an uncommitted tail. Each writer restores the committed frame, truncates and syncs, then durably publishes two `Unknown` outcomes. A separate SIGKILL check for each implementation verifies PID and occurrence preservation, tail repair and no replay of an observable child side effect. A process crash does not test power-loss behavior.
+- **Concurrent dispatch.** Four jobs share each due time in five bursts, 1,103 ms apart, with a four-child cap and 100 ms ticks. Each child runs `/bin/sleep 0.30`. The last burst has room to finish before the daemon deadline. Three fresh daemons per implementation give 60 starts and 15 bursts. Start latency is recorded just after spawn minus intended UTC time, so it includes the durable claim and any waiting behind sibling writes. Burst spread is last minus first start at a shared due instant; jitter is also reported as population standard deviation. The fixed-tick Ritual binary uses the same durable store protocol and workload.
+- **Footprint.** Executable and resolved ELF library sizes use on-disk byte lengths (`ldd`, unique paths, excluding the virtual DSO). The Python standard library is counted separately from the ELF closure and excludes installed third-party packages. Ritual needs no application runtime or package installation; the Linux build links libc and its loader and uses system zoneinfo and `/bin/kill` for process-group signals.
+
+There are 21 independent launches per CLI measurement and 11 per recovery measurement. CLI and dispatch implementation order alternates. The JSON includes raw samples, nearest-rank p95, range and population standard deviation. The Python daemon and journal writer implement the measured scheduling and durability paths; their coverage does not make them a production alternative. These results do not rank native cron or systemd.
+
+## v0.2.0 measurements
+
+2026-12-29, 14:32 PST · AMD Ryzen 9 9900X · Linux `7.3.11-2-omarchy` x86-64 · ext4 on NVMe · tzdata 2026f · Blood 0.0.26 · Python 3.14.10 · Node v26.15.1. One-minute load was 4.357 at the first window and at most 4.780 at the start of any of 446 timed windows. [Raw samples and artifact hashes](bench/v0.2.0-linux-x86_64.json).
+
+| Elapsed ms (median / p95) | Ritual | Python | Node |
+| --- | ---: | ---: | ---: |
+| Fresh `--version` | 0.450 / 0.537 | 8.555 / 9.171 | 17.069 / 18.795 |
+| Strict `validate` | 0.563 / 0.706 | 30.162 / 36.662 | 26.146 / 30.390 |
+| `next`, 1,000 DST-aware events | 0.953 / 1.042 | 33.093 / 34.314 | — |
+| Compacted `status` | 1.289 / 1.443 | 51.077 / 56.905 | — |
+| Compacted `logs`, 20 results | 1.195 / 1.417 | 49.623 / 54.237 | — |
+| Durable manual run, fresh store | 117.405 / 118.325 | 156.604 / 162.826 | — |
+| Durable manual run, initialized store | 75.799 / 76.905 | 114.947 / 118.099 | — |
+| Recover 1,000 attempts | 64.058 / 69.722 | 115.347 / 127.797 | — |
+
+| Resource or rate | Ritual | Python | Node |
+| --- | ---: | ---: | ---: |
+| `next` end-to-end events/s | 1,049,000 | 30,217 | — |
+| Recovery end-to-end attempts/s | 15,611 | 8,669 | — |
+| Idle RSS / PSS (KiB), 17 jobs | 3,288 / 1,190 | 19,228 / 11,194 | — |
+| Idle CPU slices in 2 s | 20 | 21 | — |
+| Idle voluntary / involuntary switches in 2 s | 20 / 0 | 20 / 1 | — |
+| Executable bytes | 1,019,824 | 14,424 | 65,848,288 |
+| ELF dependency objects, total / beyond libc and loader | 2 / 0 | 4 / 2 | 43 / 41 |
+| ELF closure bytes, including executable | 3,498,048 | 10,142,264 | 123,722,832 |
+| Installed Python stdlib bytes, separate from ELF closure | — | 69,146,380 | — |
+
+The journal shrank from **10,447,045 to 315,449 bytes** when compacted from 10,000 to 5,000 terminal attempts. Both readers used those same 315,449 bytes and the same marker.
+
+| Concurrent dispatch (ms) | Ritual, deadline-aware | Ritual v0.2.0 tag, fixed tick | Python |
+| --- | ---: | ---: | ---: |
+| Start delay, median / p95 | 140 / 260 | 184 / 307 | 149.5 / 260 |
+| Start delay, population SD / max | 89.595 / 371 | 86.487 / 360 | 94.379 / 438 |
+| Within-burst spread, median / p95 | 202 / 324 | 226 / 275 | 203 / 389 |
+| Peak recorded overlap in each run | 4 / 4 / 4 | 4 / 4 / 4 | 4 / 4 / 4 |
+
+Deadline-aware waking reduced the median by 44 ms and the p95 by 47 ms. The worst sample and within-burst p95 were higher than at the tag. The daemon still serializes durable start records on one writer. A 100 ms tick is neither a bound on dispatch latency nor a guarantee about tail jitter.
+
+### Why manual dispatch takes about 117 ms
+
+The v0.1.0 tag reproduced the historical result: **117.122 / 119.016 ms** fresh and **76.381 / 78.651 ms** initialized, median / p95 on the same host. The old Python poller skipped the durable lifecycle; the new Python reference publishes the same three records as Ritual.
+
+| Traced sync group (calls / median summed time in ms) | Ritual fresh | Ritual initialized | Python initialized | v0.1.0 fresh |
+| --- | ---: | ---: | ---: | ---: |
+| Store parent directory | 1 / 8.582 | 0 / 0 | 0 / 0 | 1 / 7.695 |
+| Initial journal temp | 1 / 7.746 | 0 / 0 | 0 / 0 | 1 / 8.572 |
+| Journal append | 3 / 23.913 | 3 / 24.816 | 3 / 24.822 | 3 / 24.963 |
+| Marker temp | 4 / 32.582 | 3 / 23.977 | 3 / 24.096 | 4 / 32.886 |
+| Store directory | 5 / 40.871 | 3 / 24.748 | 3 / 24.722 | 5 / 40.498 |
+| All syncs | 14 / 113.618 | 9 / 73.633 | 9 / 73.600 | 14 / 114.639 |
+
+These are separate five-run `strace` samples; the median of the totals need not equal the sum of the group medians. The Python fresh-store trace also had 14 syncs, taking **113.498 ms** in aggregate. None of the traced `/bin/true` runs called `nanosleep` or `clock_nanosleep`. Fresh-store creation adds five syncs; the remaining nine are the three lifecycle publications. Each journal sync protects the replayable committed prefix, the marker file sync protects the final-frame copy, and the directory sync makes the marker replacement durable. The profile shows no redundant sleep or sync to remove under this protocol.
+
+## Historical v0.1.0 reproduction
+
+The original benchmark at the `v0.1.0` tag used a **synthetic Python interval poller**, with a small JSON validator and a separate JSON-lines recovery fixture. It had no durable claim or equivalent crash guarantees. The old columns are retained to explain earlier published numbers.
 
 - New process per `--version`, `validate` and manual `/bin/true` dispatch, 21 samples each. Filesystem caches remain warm. Manual time includes CLI startup, validation and exit; Ritual also creates a fresh private store and commits the lifecycle.
 - Idle daemon at 100 ms ticks, 500 ms warm-up, 2 s observation. Repeat for Ritual supervising `/bin/sleep 5`, with `Running` confirmed at both ends of the sample. RSS/PSS from `smaps_rollup`, context-switch deltas from `status`, CPU time slices from `schedstat` as a wakeup proxy. The host does not expose an exact per-process wakeup counter.
