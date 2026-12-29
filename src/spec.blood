@@ -33,6 +33,7 @@ pub struct JobSpec {
     cwd: Option<str> = .None
     env_allowlist: Vec<str> = []
     timeout_ms: u64 = 60000
+    kill_grace_ms: u64 = 150
     misfire_grace_ms: Option<u64> = .None
     catch_up: CatchUp = .Skip
     overlap: Overlap = .Skip

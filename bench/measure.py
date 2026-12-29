@@ -59,17 +59,21 @@ def counters(pid):
     return fields
 
 
-def idle(binary, path):
+def resources(binary, path, state="idle"):
     gate()
-    with subprocess.Popen(daemon(binary, path, "idle", 100, 3000),
+    with subprocess.Popen(daemon(binary, path, state, 100, 3000),
                           stdout=subprocess.PIPE) as child:
         time.sleep(.5)
+        if state == "supervising":
+            assert b'"Running"' in (Path(state) / "commit").read_bytes()
         before = counters(child.pid)
         time.sleep(2)
         after = counters(child.pid)
+        if state == "supervising":
+            assert b'"Running"' in (Path(state) / "commit").read_bytes()
         child.communicate(timeout=5)
         assert child.returncode == 0
-    print("idle KiB", before["Rss"], before["Pss"], "2s delta",
+    print(state, "KiB", before["Rss"], before["Pss"], "2s delta",
           {k: after[k] - before[k] for k in ("slices", "voluntary_ctxt_switches",
                                              "nonvoluntary_ctxt_switches")}, flush=True)
 
@@ -116,6 +120,9 @@ def seed():
 
 def recovery(binary, fixture):
     journal, tip, baseline = fixture
+    # Open as a writer without registering any schedules or spawning a child.
+    disabled = dict(json.loads(Path("idle.json").read_text()), enabled=False)
+    Path("disabled.json").write_text(json.dumps(disabled))
     samples = []
     for i in range(11):
         if binary == P:
@@ -126,7 +133,7 @@ def recovery(binary, fixture):
             directory.mkdir(mode=0o700)
             (directory / "journal").write_bytes(journal + b"torn")
             (directory / "commit").write_bytes(tip)
-            argv = R + ["status", "--state-dir", str(directory), "--json"]
+            argv = daemon(R, "disabled.json", str(directory), 100, 1)
         gate()
         start = time.perf_counter_ns()
         result = command(argv)
@@ -134,14 +141,16 @@ def recovery(binary, fixture):
         if binary == R:
             counts = json.loads(result)["counts"]
             assert counts["Succeeded"] == 999 and counts["Unknown"] == 1
+            assert not (directory / "journal").read_bytes().startswith(b"torn", len(journal))
         else:
             assert int(result) == 1
     ms = describe("recovery", samples)
+    print(f"range={min(samples):.3f}..{max(samples):.3f} ms", flush=True)
     print(f"{1e6 / ms:.0f} attempts/s", flush=True)
 
 
 def main():
-    print(platform.node(), platform.release(), platform.machine(), platform.python_version(),
+    print(platform.release(), platform.machine(), platform.python_version(),
           os.getloadavg(), Path(R[0]).stat().st_size, "bytes", flush=True)
     path = spec("idle.json", 8000000000000)
     fixture = seed()
@@ -158,7 +167,12 @@ def main():
                 command(argv)
                 samples.append((time.perf_counter_ns() - start) / 1e6)
             describe(args[0], samples)
-        idle(binary, path)
+        resources(binary, path)
+        if binary == R:
+            sleeper = dict(id="quiet", revision=1, catch_up="Latest", argv=["/bin/sleep", "5"],
+                           schedule=dict(type="OneShot", at_utc_ms=0))
+            Path("quiet.json").write_text(json.dumps(sleeper))
+            resources(binary, "quiet.json", "supervising")
         jitter(binary)
         recovery(binary, fixture)
 

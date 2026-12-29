@@ -9,7 +9,7 @@ pub struct Status {
     counts: Map<str, u64>
 }
 
-pub fn status(s: ritual.store.Store, dir: str, busy: bool) -> Status needs { std.sys.Fs } {
+pub fn status(s: ritual.store.Store) -> Status needs { std.sys.Fs } {
     let counts = Map.new<str, u64>()
     for name in ["Claimed", "Running", "Succeeded", "Failed", "TimedOut", "Cancelled", "Unknown"] {
         counts.insert(name.clone(), 0)
@@ -19,13 +19,7 @@ pub fn status(s: ritual.store.Store, dir: str, busy: bool) -> Status needs { std
         let n = counts.get_cloned(name) ?? 0
         counts.insert(move name, n + 1)
     }
-    let pid: Option<u64> = .None
-    if busy {
-        let text = std.sys.Fs.read_text("$dir/daemon.lock") ?? ""
-        let value = std.num.parse_u64(text.trim()) ?? 0
-        if value > 0 { pid = .Some(value) }
-    }
-    .{ writer_active: busy, writer_pid: pid, watermarks: s.watermarks.clone(), counts }
+    .{ writer_active: s.busy(), writer_pid: s.writer_pid(), watermarks: s.watermarks.clone(), counts }
 }
 
 pub fn recent(s: ritual.store.Store, job: str, limit: u64) -> Vec<ritual.store.Attempt> {
@@ -45,45 +39,65 @@ priv fn initial(plan: ritual.spec.Plan, now: i64) -> i64 {
     now - 1
 }
 
-// After extended downtime skip directly to the suffix that can be selected
-// by catch-up. A millisecond interval needn't allocate a day of missed ticks.
-priv fn lower_bound(plan: ritual.spec.Plan, last: i64, through: i64) -> i64 {
+// The daemon needs only the newest runnable occurrences. Unlike simulation,
+// it needn't allocate a report of every slot missed during an outage.
+priv fn candidates(plan: ritual.spec.Plan, mut cache: ritual.schedule.CalendarCache,
+                   last: i64, through: i64) -> Vec<ritual.schedule.Slot> fails { ritual.schedule.WindowTooLarge } {
+    let count = match plan.job.catch_up { .Bounded(n) => std.num.min(n, 100000), _ => 1u64 }
+    let after = last
     if plan.pattern is .Interval { every, .. } {
-        let count = match plan.job.catch_up { .Bounded(n) => n, _ => 1u64 }
         let span = every.saturating_mul(count)
-        if span < (through - last).to_u64() { return through - span.to_i64() }
+        if span < (through - last).to_u64() { after = through - span.to_i64() }
     }
-    last
+    if plan.pattern is .Calendar { .. } {
+        // One UTC day fits comfortably under due's report limit. Reuse its
+        // gap/fold resolution and deduplication even across day boundaries.
+        let slots = Vec.new<ritual.schedule.Slot>()
+        let end = through
+        while end > last && slots.len() < count {
+            let midnight = ritual.tz.floor_div(end, ritual.tz.DAY_MS) * ritual.tz.DAY_MS
+            let start = std.num.max(last, midnight - 1)
+            let day = ritual.schedule.due(plan, mut cache, start, end, 100000)?
+            let i = day.len()
+            while i > 0 && slots.len() < count {
+                i -= 1
+                if !day[i].skipped_gap { slots.push(day[i]) }
+            }
+            end = start
+        }
+        slots.reverse()
+        return slots
+    }
+    ritual.schedule.due(plan, mut cache, after, through, count)?
 }
 
 priv fn tick(mut s: ritual.store.Store, plans: Vec<ritual.spec.Plan>, mut caches: Vec<ritual.schedule.CalendarCache>,
-             watcher: std.sys.SignalWatcher, until: u64, grace: ritual.engine.GraceMs) -> bool
+             mut scanned_through: Vec<i64>, watcher: std.sys.SignalWatcher, until: u64, grace: ritual.engine.GraceMs) -> bool
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError } {
-    let through = ritual.engine.now().wall_utc_ms
     for i in 0..plans.len() {
         let plan = plans[i]
         if !plan.job.enabled { continue }
-        let key = "${plan.job.id}@r${plan.job.revision}"
-        let last = s.watermarks.get_cloned(key) ?? fail std.sys.io(.Invalid, "watermark")
+        let through = ritual.engine.now().wall_utc_ms
+        let last = scanned_through[i]
         if through <= last { continue }
-        let slots = ritual.schedule.due(plan, mut caches[i], lower_bound(plan, last, through), through, 100000)
+        let slots = candidates(plan, mut caches[i], last, through)
             ?? fail std.sys.io(.Invalid, "over 100000 due slots")
-        if slots.is_empty() { continue }
-        let remaining = 0u64
-        for slot in slots { if !slot.skipped_gap { remaining += 1 } }
+        let remaining = slots.len()
         for slot in slots {
-            if slot.skipped_gap { continue }
-            let selected = ritual.engine.keep(plan.job, remaining, through - slot.ms, grace)
+            let now = ritual.engine.now()
+            if now.monotonic_ms >= until || std.sys.Signals.try_recv(watcher)?.is_some() { return false }
+            let late = std.num.max(now.wall_utc_ms, through) - slot.ms
+            let selected = ritual.engine.keep(plan.job, remaining, late, grace)
             remaining -= 1
             if !selected { continue }
-            if ritual.engine.now().monotonic_ms >= until || std.sys.Signals.try_recv(watcher)?.is_some() { return false }
             let stop = false
             let _ = ritual.runner.run(mut s, watcher, mut stop, until, plan.job, slot.ms)?
             if stop { return false }
         }
         // No cursor can advance past work that hasn't been claimed. If a
         // crash precedes this write, the occurrence index rejects duplicates.
-        s.advance(key, through)?
+        if !slots.is_empty() { s.advance("${plan.job.id}@r${plan.job.revision}", through)? }
+        scanned_through[i] = through
     }
     true
 }
@@ -92,6 +106,7 @@ pub fn serve(mut s: ritual.store.Store, plans: Vec<ritual.spec.Plan>, opts: ritu
              watcher: std.sys.SignalWatcher)
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError } {
     let caches = Vec.new<ritual.schedule.CalendarCache>()
+    let scanned_through = Vec.new<i64>()
     let start = ritual.engine.now()
     let next = start.monotonic_ms
     let until = if opts.for_ms == 0 { std.u64.MAX } else { next.saturating_add(opts.for_ms) }
@@ -100,9 +115,9 @@ pub fn serve(mut s: ritual.store.Store, plans: Vec<ritual.spec.Plan>, opts: ritu
     for plan in plans {
         caches.push(.{})
         let key = "${plan.job.id}@r${plan.job.revision}"
-        if plan.job.enabled && !s.watermarks.contains(key) {
-            s.advance(key, initial(plan, start.wall_utc_ms))?
-        }
+        let last = s.watermarks.get_cloned(key) ?? initial(plan, start.wall_utc_ms)
+        if plan.job.enabled { s.advance(key, last)? }
+        scanned_through.push(last)
     }
     loop {
         let now = ritual.engine.now().monotonic_ms
@@ -113,7 +128,7 @@ pub fn serve(mut s: ritual.store.Store, plans: Vec<ritual.spec.Plan>, opts: ritu
             continue
         }
         if std.sys.Signals.try_recv(watcher)?.is_some() { break }
-        if !tick(mut s, plans, mut caches, watcher, until, grace)? { break }
+        if !tick(mut s, plans, mut caches, mut scanned_through, watcher, until, grace)? { break }
         next += ((now - next) / opts.tick_ms + 1) * opts.tick_ms
     }
 }

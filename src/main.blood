@@ -108,7 +108,7 @@ priv fn durable(opts: ritual.cli.Options, plans: Vec<ritual.spec.Plan>, json: bo
         }
         ritual.daemon.serve(mut s, plans, opts, watcher)?
     }
-    let status = ritual.daemon.status(s, opts.state_dir, s.busy())
+    let status = ritual.daemon.status(s)
     if json { return ("${std.json.encode(status)}\n", 0) }
     let text = "Store v${status.schema}: "
     if status.writer_active { text.push("active (PID ${status.writer_pid ?? 0})") } else { text.push("idle") }

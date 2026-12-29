@@ -46,6 +46,12 @@ for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
                 proc.kill()
     with (state / "journal").open("ab") as f:
         f.write(b"\xffpartial")
+    if sig == signal.SIGKILL:
+        snapshot = {p: p.read_bytes() for p in state.iterdir()}
+        idle = json.loads(subprocess.check_output([binary, "status", *flags]))
+        assert not idle["writer_active"] and idle["counts"]["Running"] == 1
+        assert json.loads(subprocess.check_output([binary, "logs", *flags]))[0]["state"] == "Running"
+        assert snapshot == {p: p.read_bytes() for p in state.iterdir()}
     report = json.loads(subprocess.check_output(daemon + ["--for-ms", "100"], timeout=3))
     expected = "Unknown" if sig == signal.SIGKILL else "Cancelled"
     assert report["counts"][expected] == 1

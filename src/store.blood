@@ -39,6 +39,7 @@ priv enum Record {
 pub struct Store {
     priv lock: std.os.Fd
     priv writer: bool
+    priv writer_active: bool = false
     priv dir: str
     priv end: u64
     priv keys: Set<str> = Set.new<str>()
@@ -52,8 +53,8 @@ priv fn invalid() -> std.sys.IoError {
 
 /// Keep this descriptor open for the entire writer lifetime. Never replace
 /// the inode bearing the lock (including when refreshing the PID).
-priv fn lock_file(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !std.sys.Fs.exists(dir)? {
+priv fn lock_file(dir: str, query: bool) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !query && !std.sys.Fs.exists(dir)? {
         std.sys.Fs.create_dir_mode(dir, 0o700) catch {
             e => { if e.kind != .Exists { fail e } }
         }
@@ -63,16 +64,34 @@ priv fn lock_file(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.Io
     if info.kind != .Dir || (info.mode & 0o077) != 0 {
         fail std.sys.io(.Denied, "use a private 0700 state directory")
     }
+    if query { return std.sys.Fs.open("$dir/daemon.lock", .ReadNonBlockNoFollow)? }
     std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$dir/daemon.lock"), .ReadWriteCreateNoFollow, 0o600)?
 }
 
-priv fn acquire(fd: std.os.Fd) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+// Probe with a shared lock so two queries never mistake each other for a
+// writer. Release it before reading even the first byte of the snapshot.
+priv fn probe(fd: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lock(fd, .SharedNonBlocking) catch {
+        e => { if e.kind == .WouldBlock { return true }; fail e }
+    }
+    std.sys.Fs.lock(fd, .Unlock)?
+    false
+}
+
+priv fn acquire(fd: std.os.Fd, dir: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch {
-        e => { if e.kind == .WouldBlock { return false }; fail e }
+        e => {
+            if e.kind == .WouldBlock { fail std.sys.io(.WouldBlock, "state directory already locked") }
+            fail e
+        }
+    }
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.kind == .File && (entry.name.starts_with(".commit.blood-tmp-") || entry.name.starts_with(".journal.blood-tmp-")) {
+            std.sys.Fs.remove("$dir/${entry.name}")?
+        }
     }
     std.sys.Fs.truncate(fd, 0)?
     let _ = std.sys.Fs.write_at(fd, 0, "${std.sys.Process.pid()}\n")?
-    true
 }
 
 // A frame's CRC covers its absolute position and JSON. An atomic, durable
@@ -155,17 +174,26 @@ pub fn Store.close(move s: Store) needs { std.sys.Fs } {
     std.sys.Fs.close_quiet(move lock)
 }
 
-pub fn Store.busy(s: Store) -> bool { !s.writer }
+pub fn Store.busy(s: Store) -> bool { s.writer_active }
 
-pub fn open(dir: str, query: bool) -> Store
+pub fn Store.writer_pid(s: Store) -> Option<u64> needs { std.sys.Fs } {
+    if !s.writer_active { return .None }
+    let buf = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(s.lock, 0, 32, mut buf) ?? return .None
+    let text = std.bytes.Bytes.into_str(move buf) ?? return .None
+    let pid = std.num.parse_u64(text.trim()) ?? return .None
+    .Some(pid)
+}
+
+pub fn open(path: str, query: bool) -> Store
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
-    if query && !std.sys.Fs.exists("$dir/commit")? { fail std.sys.io(.NotFound, "no initialized store") }
-    let s = Store { lock: lock_file(dir)?, writer: false, dir: dir.clone(), end: 0 }
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == 47 { end -= 1 }
+    let dir = path[0..end].clone()
+    let s = Store { lock: lock_file(dir, query)?, writer: !query, dir: dir.clone(), end: 0 }
     errdefer Store.close(move s)
-    let writer = acquire(s.lock)?
-    if !writer && !query { fail std.sys.io(.WouldBlock, "state directory already locked") }
-    s.writer = writer
-    load(mut s, dir, writer)?
+    if query { s.writer_active = probe(s.lock)? } else { acquire(s.lock, dir)? }
+    load(mut s, dir, !query)?
     s
 }
 
@@ -175,11 +203,15 @@ priv fn load(mut s: Store, dir: str, writer: bool) needs { std.sys.Fs, std.sys.C
     let path = "$dir/journal"
     let marker = "$dir/commit"
     if writer && !std.sys.Fs.exists(marker)? {
-        if std.sys.Fs.exists(path)? && (std.sys.Fs.read_text(path) ?? fail invalid()) != HEADER { fail invalid() }
+        if std.sys.Fs.exists(path)? {
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, HEADER.len())?
+            if (std.bytes.Bytes.into_str(move bytes) ?? fail invalid()) != HEADER { fail invalid() }
+        }
         std.sys.write_text(path, HEADER)?
         std.sys.write_text(marker, HEADER)?
     }
-    let tip = std.sys.Fs.read_text(marker) ?? fail invalid()
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(marker, std.sys.MAX_FILE_LEN)?
+    let tip = std.bytes.Bytes.into_str(move bytes) ?? fail invalid()
     let cut = if tip == HEADER { 0u64 } else { unpack(tip)?.0 }
     if tip != HEADER && cut < HEADER.len() { fail invalid() }
     let fd = std.sys.Fs.open(path, if writer { .ReadWriteNoFollow } else { .ReadNonBlockNoFollow })?

@@ -1,7 +1,5 @@
 namespace ritual.runner
 
-priv const GRACE_MS: u64 = 150
-
 priv struct Capture {
     bytes: std.bytes.Bytes = std.bytes.Bytes.new()
     truncated: bool = false
@@ -25,11 +23,10 @@ priv fn drain(mut child: std.sys.IoChild, mut stream: Capture, mut scratch: std.
     n > 0
 }
 
-priv fn preview(mut stream: Capture) -> str {
-    let text = std.text.from_utf8_lossy(stream.bytes.view_of())
+priv fn preview(move text: str, mut truncated: bool) -> str {
     if text.len() <= ritual.store.CAP { return text }
     // Replacement characters may have expanded malformed input.
-    stream.truncated = true
+    truncated = true
     let n = ritual.store.CAP
     while !text.is_char_boundary(n) { n -= 1 }
     text[0..n].clone()
@@ -46,20 +43,29 @@ priv fn command(job: ritual.spec.JobSpec) -> std.sys.Command needs { std.sys.Env
     cmd
 }
 
-priv fn send(pid: u32, sig: i32) needs { std.sys.Process } fails { std.sys.IoError } {
+// An exited leader still needs reaping. A leader we cannot signal still
+// needs supervision: retain the cancellation/timeout and wait for its exit.
+priv fn signal_error(code: i32) -> bool fails { std.sys.IoError } {
+    if code == std.os.EPERM { return false }
+    if code == std.os.ESRCH { return true }
+    fail std.sys.io_of(code, "signal child")
+}
+
+priv fn send(pid: u32, sig: i32) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
     std.sys.Process.kill(pid.to_u64(), sig) catch {
-        // Exit between try_wait and kill: collect the status on the next pass.
-        e => { if e.code != std.os.ESRCH { fail std.sys.io_of(e.code, "signal child") } }
+        e => return signal_error(e.code)?
     }
+    true
 }
 
 priv fn supervise(mut child: std.sys.IoChild, watcher: std.sys.SignalWatcher, mut stop: bool,
-                  deadline: u64, until: u64, mut a: ritual.store.Attempt)
+                  deadline: u64, until: u64, kill_grace_ms: u64, mut a: ritual.store.Attempt)
     needs { std.sys.Process, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError } {
     let out = Capture {}
     let err = Capture {}
     let scratch = std.bytes.Bytes.new()
     let escalate = std.u64.MAX
+    let diagnostic = ""
     loop {
         let exit = child.try_wait()?
         let progress = drain(mut child, mut out, mut scratch, false)?
@@ -83,18 +89,19 @@ priv fn supervise(mut child: std.sys.IoChild, watcher: std.sys.SignalWatcher, mu
         if now >= until || std.sys.Signals.try_recv(watcher)?.is_some() { stop = true }
         if a.state == .Running && (stop || now >= deadline) {
             a.state = if stop { .Cancelled } else { .TimedOut }
-            send(child.pid(), std.os.SIGTERM)?
-            escalate = now.saturating_add(GRACE_MS)
+            if !send(child.pid(), std.os.SIGTERM)? { diagnostic.push("SIGTERM denied (EPERM)\n") }
+            escalate = now.saturating_add(kill_grace_ms)
         } else if now >= escalate {
-            send(child.pid(), 9)?
+            if !send(child.pid(), 9)? { diagnostic.push("SIGKILL denied (EPERM)\n") }
             escalate = std.u64.MAX
         }
         if !progress && !more { std.sys.Clock.sleep(std.time.millis(1)) }
     }
-    a.stdout_preview = preview(mut out)
-    a.stderr_preview = preview(mut err)
     a.stdout_truncated = out.truncated
     a.stderr_truncated = err.truncated
+    a.stdout_preview = preview(std.text.from_utf8_lossy(out.bytes.view_of()), mut a.stdout_truncated)
+    diagnostic.push(std.text.from_utf8_lossy(err.bytes.view_of()))
+    a.stderr_preview = preview(move diagnostic, mut a.stderr_truncated)
 }
 
 pub fn run(mut s: ritual.store.Store, watcher: std.sys.SignalWatcher, mut stop: bool,
@@ -109,8 +116,9 @@ pub fn run(mut s: ritual.store.Store, watcher: std.sys.SignalWatcher, mut stop: 
         let child = std.sys.spawn_io(command(job), .{
             stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true
         }) catch {
-            _ => {
+            e => {
                 a.state = .Failed
+                a.stderr_preview = preview("spawn: $e", mut a.stderr_truncated)
                 a.finished_utc_ms = .Some(ritual.engine.now().wall_utc_ms)
                 s.update(a)?
                 return .Some(a)
@@ -123,7 +131,7 @@ pub fn run(mut s: ritual.store.Store, watcher: std.sys.SignalWatcher, mut stop: 
         a.started_utc_ms = .Some(ritual.engine.now().wall_utc_ms)
         a.state = .Running
         s.update(a)?
-        supervise(mut child, watcher, mut stop, start.monotonic_ms.saturating_add(job.timeout_ms), until, mut a)?
+        supervise(mut child, watcher, mut stop, start.monotonic_ms.saturating_add(job.timeout_ms), until, job.kill_grace_ms, mut a)?
     }
     a.finished_utc_ms = .Some(ritual.engine.now().wall_utc_ms)
     s.update(a)?
