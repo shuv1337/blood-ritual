@@ -21,7 +21,7 @@ import time
 import zlib
 
 binary = "/mnt/data/build/blood-ritual/ritual"
-assert subprocess.check_output([binary, "--version"]) == b"ritual 0.2.0\n"
+assert subprocess.check_output([binary, "--version"]) == b"ritual 0.2.1\n"
 
 def write(spec):
     Path("new.json").write_text(json.dumps(spec))
