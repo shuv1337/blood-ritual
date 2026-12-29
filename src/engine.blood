@@ -77,6 +77,14 @@ priv fn dispatch(mut state: State, mut events: Vec<ritual.Event>, tick: Tick, mo
     }
 }
 
+pub fn keep(job: ritual.spec.JobSpec, remaining: u64, lateness: i64, grace_ms: GraceMs) -> bool {
+    match job.catch_up {
+        .Skip => remaining == 1 && lateness.to_u64() <= (job.misfire_grace_ms ?? grace_ms.to_u64()),
+        .Latest => remaining == 1,
+        .Bounded(max_runs) => remaining <= max_runs
+    }
+}
+
 priv fn process(mut state: State, slots: Vec<ritual.schedule.Slot>, mut events: Vec<ritual.Event>, tick: Tick, duration: u64, grace_ms: GraceMs) {
     retire(mut state, mut events, tick, duration)
     state.high_water = std.num.max(state.high_water, tick.wall_utc_ms)
@@ -94,13 +102,9 @@ priv fn process(mut state: State, slots: Vec<ritual.schedule.Slot>, mut events: 
             emit(mut events, tick, id, .SkippedDstGap)
             continue
         }
-        let keep = match state.plan.job.catch_up {
-            .Skip => remaining == 1 && tick.wall_utc_ms.saturating_sub(slot.ms) <= grace_ms,
-            .Latest => remaining == 1,
-            .Bounded(max_runs) => remaining <= max_runs
-        }
+        let selected = keep(state.plan.job, remaining, tick.wall_utc_ms.saturating_sub(slot.ms), grace_ms)
         remaining -= 1
-        if keep {
+        if selected {
             dispatch(mut state, mut events, tick, move id, duration)
         } else {
             emit(mut events, tick, id, .SkippedCatchUp)

@@ -1,0 +1,60 @@
+namespace ritual.runner
+
+priv fn once(move argv: Vec<str>, timeout: u64) -> ritual.store.Attempt
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals }
+    fails { std.sys.IoError } {
+    let dir = ritual.store.fixture()?
+    defer ritual.store.cleanup(dir)
+    let s = ritual.store.open(dir, false)?
+    defer ritual.store.Store.close(move s)
+    let w = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.SignalWatcher.close(move w)?
+    let job = ritual.spec.JobSpec {
+        id: "cmd", revision: 1, schedule: .OneShot(1), argv, cwd: .Some(dir.clone()),
+        timeout_ms: timeout, env_allowlist: ["TMPDIR"]
+    }
+    let stop = false
+    let a = run(mut s, w, mut stop, std.u64.MAX, job, 1)? ?? fail std.sys.io(.Invalid, "duplicate")
+    let restored = ritual.store.open(dir, true)?
+    defer ritual.store.Store.close(move restored)
+    assert restored.attempts.len() == 1 && std.json.encode(restored.attempts[0]) == std.json.encode(a)
+    a
+}
+
+test "runner literal arguments, success, failure, cwd and exact environment" {
+    provide { std.sys.Host } {
+        let echo = once(["/bin/echo", "$$HOME; *"], 2000)?
+        assert echo.state == .Succeeded && echo.exit_code == .Some(0) && echo.stdout_preview == "$$HOME; *\n"
+        assert echo.pid.is_some() && echo.started_utc_ms.is_some()
+        let bad = once(["/bin/sh", "-c", "pwd; echo oops >&2; exit 23"], 2000)?
+        assert bad.state == .Failed && bad.exit_code == .Some(23) && bad.stderr_preview == "oops\n"
+        assert bad.stdout_preview.starts_with("/mnt/data/tmp/blood-ritual-test-")
+        let vars = std.sys.EnvMap.empty().set("TMPDIR", "/mnt/data/tmp")?.set("RITUAL_TEST_SECRET", "hidden")?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let env = once(["/usr/bin/env"], 2000)?
+            assert env.stdout_preview == "TMPDIR=/mnt/data/tmp\n" && env.stderr_preview.is_empty()
+        }
+        let missing = once(["/nonexistent-ritual-test"], 2000)?
+        assert missing.state == .Failed && missing.pid.is_none()
+    }
+}
+
+test "runner drains noisy binary pipes and caps both previews" {
+    provide { std.sys.Host } {
+        let a = once(["/bin/sh", "-c", "head -c 1048576 /dev/zero; head -c 1048576 /dev/zero >&2"], 5000)?
+        assert a.state == .Succeeded && a.stdout_truncated && a.stderr_truncated
+        assert a.stdout_preview.len() == ritual.store.CAP && a.stderr_preview.len() == ritual.store.CAP
+    }
+}
+
+test "runner monotonic timeout sends TERM then escalates to KILL" {
+    provide { std.sys.Host } {
+        let start = ritual.engine.now().monotonic_ms
+        let normal = once(["/bin/sleep", "10"], 100)?
+        assert normal.state == .TimedOut && normal.signal == .Some(15)
+        let trap = once(["/bin/sh", "-c", "trap '' TERM; exec /bin/sleep 10"], 100)?
+        assert trap.state == .TimedOut && trap.signal == .Some(9)
+        let elapsed = ritual.engine.now().monotonic_ms - start
+        assert elapsed >= 340 && elapsed < 3000
+    }
+}

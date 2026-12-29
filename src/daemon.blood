@@ -1,0 +1,119 @@
+namespace ritual.daemon
+
+@derive(std.Json)
+pub struct Status {
+    schema: u64 = 1
+    writer_active: bool
+    writer_pid: Option<u64> = .None
+    watermarks: Map<str, i64>
+    counts: Map<str, u64>
+}
+
+pub fn status(s: ritual.store.Store, dir: str, busy: bool) -> Status needs { std.sys.Fs } {
+    let counts = Map.new<str, u64>()
+    for name in ["Claimed", "Running", "Succeeded", "Failed", "TimedOut", "Cancelled", "Unknown"] {
+        counts.insert(name.clone(), 0)
+    }
+    for a in s.attempts {
+        let name = a.state.name()
+        let n = counts.get_cloned(name) ?? 0
+        counts.insert(move name, n + 1)
+    }
+    let pid: Option<u64> = .None
+    if busy {
+        let text = std.sys.Fs.read_text("$dir/daemon.lock") ?? ""
+        let value = std.num.parse_u64(text.trim()) ?? 0
+        if value > 0 { pid = .Some(value) }
+    }
+    .{ writer_active: busy, writer_pid: pid, watermarks: s.watermarks.clone(), counts }
+}
+
+pub fn recent(s: ritual.store.Store, job: str, limit: u64) -> Vec<ritual.store.Attempt> {
+    let rows = Vec.new<ritual.store.Attempt>()
+    let i = s.attempts.len()
+    while i > 0 && rows.len() < limit {
+        i -= 1
+        if job.is_empty() || s.attempts[i].job_id == job { rows.push(s.attempts[i].clone()) }
+    }
+    rows
+}
+
+// Start a newly registered repeating schedule at the first tick. One-shots
+// carry their own absolute deadline, including ones already in the past.
+priv fn initial(plan: ritual.spec.Plan, now: i64) -> i64 {
+    if plan.pattern is .Once(at) { return std.num.min(now, at) - 1 }
+    now - 1
+}
+
+// After extended downtime skip directly to the suffix that can be selected
+// by catch-up. A millisecond interval needn't allocate a day of missed ticks.
+priv fn lower_bound(plan: ritual.spec.Plan, last: i64, through: i64) -> i64 {
+    if plan.pattern is .Interval { every, .. } {
+        let count = match plan.job.catch_up { .Bounded(n) => n, _ => 1u64 }
+        let span = every.saturating_mul(count)
+        if span < (through - last).to_u64() { return through - span.to_i64() }
+    }
+    last
+}
+
+priv fn tick(mut s: ritual.store.Store, plans: Vec<ritual.spec.Plan>, mut caches: Vec<ritual.schedule.CalendarCache>,
+             watcher: std.sys.SignalWatcher, until: u64, grace: ritual.engine.GraceMs) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError } {
+    let through = ritual.engine.now().wall_utc_ms
+    for i in 0..plans.len() {
+        let plan = plans[i]
+        if !plan.job.enabled { continue }
+        let key = "${plan.job.id}@r${plan.job.revision}"
+        let last = s.watermarks.get_cloned(key) ?? fail std.sys.io(.Invalid, "watermark")
+        if through <= last { continue }
+        let slots = ritual.schedule.due(plan, mut caches[i], lower_bound(plan, last, through), through, 100000)
+            ?? fail std.sys.io(.Invalid, "over 100000 due slots")
+        if slots.is_empty() { continue }
+        let remaining = 0u64
+        for slot in slots { if !slot.skipped_gap { remaining += 1 } }
+        for slot in slots {
+            if slot.skipped_gap { continue }
+            let selected = ritual.engine.keep(plan.job, remaining, through - slot.ms, grace)
+            remaining -= 1
+            if !selected { continue }
+            if ritual.engine.now().monotonic_ms >= until || std.sys.Signals.try_recv(watcher)?.is_some() { return false }
+            let stop = false
+            let _ = ritual.runner.run(mut s, watcher, mut stop, until, plan.job, slot.ms)?
+            if stop { return false }
+        }
+        // No cursor can advance past work that hasn't been claimed. If a
+        // crash precedes this write, the occurrence index rejects duplicates.
+        s.advance(key, through)?
+    }
+    true
+}
+
+pub fn serve(mut s: ritual.store.Store, plans: Vec<ritual.spec.Plan>, opts: ritual.cli.Options,
+             watcher: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError } {
+    let caches = Vec.new<ritual.schedule.CalendarCache>()
+    let start = ritual.engine.now()
+    let next = start.monotonic_ms
+    let until = if opts.for_ms == 0 { std.u64.MAX } else { next.saturating_add(opts.for_ms) }
+    let grace = ritual.engine.GraceMs(opts.tick_ms.to_i64())
+    // Register all jobs before the first child can block this serial worker.
+    for plan in plans {
+        caches.push(.{})
+        let key = "${plan.job.id}@r${plan.job.revision}"
+        if plan.job.enabled && !s.watermarks.contains(key) {
+            s.advance(key, initial(plan, start.wall_utc_ms))?
+        }
+    }
+    loop {
+        let now = ritual.engine.now().monotonic_ms
+        if now >= until { break }
+        if now < next {
+            let ms = std.num.min(next, until) - now
+            if std.sys.Signals.wait(watcher, .Some(ms * 1000000))?.is_some() { break }
+            continue
+        }
+        if std.sys.Signals.try_recv(watcher)?.is_some() { break }
+        if !tick(mut s, plans, mut caches, watcher, until, grace)? { break }
+        next += ((now - next) / opts.tick_ms + 1) * opts.tick_ms
+    }
+}

@@ -1,0 +1,83 @@
+namespace ritual.store
+
+pub fn fixture() -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let dir = "/mnt/data/tmp/blood-ritual-test-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    dir
+}
+
+pub fn cleanup(dir: str) needs { std.sys.Fs } {
+    assert dir.starts_with("/mnt/data/tmp/blood-ritual-test-")
+    assert (std.sys.Fs.resolve(dir) ?? "") == dir
+    assert (try std.sys.Fs.remove_tree(dir)).is_ok()
+}
+
+priv fn occ(ms: i64) -> ritual.OccurrenceId {
+    .{ job_id: "probe", schedule_revision: 1, intended_instant_utc_ms: ms }
+}
+
+priv fn can_open(dir: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let s = open(dir, false) ?? return false
+    Store.close(move s)
+    true
+}
+
+test "store exclusive lock, duplicate claim and both interrupted phases survive restart" {
+    provide { std.sys.Host } {
+        let dir = fixture()?
+        defer cleanup(dir)
+        {
+            let s = open(dir, false)?
+            defer Store.close(move s)
+            assert !can_open(dir)
+            s.advance("probe@r1", 10)?
+            assert s.claim(occ(11))?.is_some()
+            assert s.claim(occ(11))?.is_none()
+            let .Some(a) = s.claim(occ(12))? else { assert false; return }
+            a.state = .Running
+            a.pid = .Some(123)
+            s.update(a)?
+            let live = open(dir, true)?
+            defer Store.close(move live)
+            assert live.busy() && (try live.claim(occ(13))).is_err()
+            assert live.attempts[0].state == .Claimed && live.attempts[1].state == .Running
+        }
+        let recovered = open(dir, false)?
+        defer Store.close(move recovered)
+        assert recovered.watermarks.get("probe@r1")? == 10
+        assert recovered.attempts.len() == 2 && recovered.attempts[1].pid == .Some(123)
+        for item in recovered.attempts { assert item.state == .Unknown }
+        assert recovered.claim(occ(11))?.is_none() && recovered.claim(occ(12))?.is_none()
+        for name in ["journal", "commit", "daemon.lock"] {
+            assert (std.sys.Fs.stat("$dir/$name")?.mode & 0o777) == 0o600
+        }
+    }
+}
+
+test "store repairs truncated and corrupt last claim and discards arbitrary uncommitted bytes" {
+    provide { std.sys.Host } {
+        let dir = fixture()?
+        defer cleanup(dir)
+        {
+            let s = open(dir, false)?
+            defer Store.close(move s)
+            s.advance("probe@r1", 10)?
+            assert s.claim(occ(11))?.is_some()
+        }
+        let fd = std.sys.Fs.open("$dir/journal", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.truncate(fd, std.sys.Fs.size(fd)? - 8)?
+        {
+            let recovered = open(dir, false)?
+            defer Store.close(move recovered)
+            assert recovered.attempts[0].state == .Unknown && recovered.claim(occ(11))?.is_none()
+        }
+        let size = std.sys.Fs.size(fd)?
+        let _ = std.sys.Fs.write_at(fd, size - 4, "BAD!")?
+        assert can_open(dir)
+        let _ = std.sys.Fs.write_at(fd, size, [255u8, 10, 0, 1])?
+        assert can_open(dir) && std.sys.Fs.size(fd)? == size
+        let _ = std.sys.Fs.write_at(fd, 20, "BAD!")?
+        assert !can_open(dir)
+    }
+}

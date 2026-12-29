@@ -1,6 +1,6 @@
 namespace ritual.cli
 
-pub const HELP: str = r#"Blood Ritual 0.1.0 — plan jobs without executing commands
+pub const HELP: str = r#"Blood Ritual 0.1.0 — plan and run local jobs
 ritual validate <spec.json> [--json]
 ritual next <spec.json> [--from TIME] [--count N] [--json]
 ritual simulate <spec.json> --from TIME --to TIME [--step-ms N]
@@ -9,6 +9,12 @@ TIME: RFC3339 or signed epoch milliseconds. next excludes TIME (default: now),
 count per job (default: 1). simulate includes both endpoints, steps by 1000 ms,
 and jumps once at an absolute epoch millisecond on the original timeline.
 Skip allows the newest match to be up to step minus 1 ms late by default.
+
+ritual run <spec.json> --job ID --state-dir DIR [--json]
+ritual daemon <spec.json> --state-dir DIR [--for-ms N] [--tick-ms N] [--json]
+ritual status --state-dir DIR [--json]
+ritual logs --state-dir DIR [--job ID] [--limit N] [--json]
+Only run and daemon execute commands. Use a private local state directory.
 "#
 
 @derive(Copy)
@@ -24,6 +30,11 @@ pub struct Options {
     grace_ms: ritual.engine.GraceMs = 0
     duration: u64 = 0
     jump: Option<Jump> = .None
+    state_dir: str = ""
+    job: str = ""
+    tick_ms: u64 = 1000
+    for_ms: u64 = 0
+    limit: u64 = 20
 }
 
 priv fn error(field: str, message: str) -> ritual.spec.Diagnostic {
@@ -37,13 +48,19 @@ priv fn jump_arg(text: str) -> Option<Jump> {
 }
 
 pub fn parse(args: Vec<str>) -> Options needs { std.sys.Clock } fails { ritual.spec.Diagnostic } {
-    if args.len() < 2 || args[1].starts_with("--") { fail error("usage", "expected command and file; see --help") }
-    let opts = Options { command: args[0].clone(), file: args[1].clone() }
+    if args.is_empty() { fail error("usage", "expected command; see --help") }
+    let logs = args[0] == "logs"
+    let query = logs || args[0] == "status"
+    let daemon = args[0] == "daemon"
+    let manual = args[0] == "run"
+    let durable = query || daemon || manual
+    if !query && (args.len() < 2 || args[1].starts_with("--")) { fail error("usage", "expected command and file; see --help") }
+    let opts = Options { command: args[0].clone(), file: if query { "" } else { args[1].clone() } }
     let sim = opts.command == "simulate"
     let next = opts.command == "next"
-    if !sim && !next && opts.command != "validate" { fail error("usage", "unknown command; see --help") }
+    if !durable && !sim && !next && opts.command != "validate" { fail error("usage", "unknown command; see --help") }
     let seen = Set.new<str>()
-    let i = 2u64
+    let i = if query { 1u64 } else { 2u64 }
     while i < args.len() {
         let flag = args[i]
         i += 1
@@ -53,7 +70,22 @@ pub fn parse(args: Vec<str>) -> Options needs { std.sys.Clock } fails { ritual.s
         let value = args[i]
         i += 1
         let invalid = error(flag, "invalid option value")
+        if durable && (value.is_empty() || value.starts_with("--")) { fail error(flag, "missing option value") }
         match flag {
+            "--state-dir" if durable => { opts.state_dir = value.clone() },
+            "--job" if manual || logs => { opts.job = value.clone() },
+            "--limit" if logs => {
+                opts.limit = std.num.parse_u64(value) ?? fail invalid
+                if opts.limit == 0 || opts.limit > 1000 { fail error(flag, "expected 1..1000") }
+            },
+            "--for-ms" if daemon => {
+                opts.for_ms = std.num.parse_u64(value) ?? fail invalid
+                if opts.for_ms == 0 { fail error(flag, "expected positive duration") }
+            },
+            "--tick-ms" if daemon => {
+                opts.tick_ms = std.num.parse_u64(value) ?? fail invalid
+                if opts.tick_ms == 0 || opts.tick_ms > 86400000 { fail error(flag, "expected 1..86400000") }
+            },
             "--from" if sim || next => { opts.from_ms = ritual.tz.parse(value) ?? fail invalid },
             "--to" if sim => { opts.to_ms = ritual.tz.parse(value) ?? fail invalid },
             "--count" if next => {
@@ -73,6 +105,8 @@ pub fn parse(args: Vec<str>) -> Options needs { std.sys.Clock } fails { ritual.s
             _ => fail error(flag, "unexpected option")
         }
     }
+    if durable && opts.state_dir.is_empty() { fail error("--state-dir", "required") }
+    if manual && opts.job.is_empty() { fail error("--job", "required") }
     if next && !seen.contains("--from") { opts.from_ms = ritual.engine.now().wall_utc_ms }
     if sim {
         if !seen.contains("--grace-ms") { opts.grace_ms = ritual.engine.GraceMs(opts.step - 1) }

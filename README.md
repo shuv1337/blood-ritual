@@ -4,7 +4,7 @@ A native, durable scheduler and job runner written in Blood.
 
 Ritual is intended to be the tiny, predictable replacement for cron and ad hoc scheduled scripts on personal and development machines. It is designed for humans and agents: declarative jobs, explicit execution semantics, trustworthy run history, and a clean CLI/MCP API.
 
-**Status:** Phase 1 is a planner and in-memory simulator. It never executes `argv`, installs a daemon, or touches live schedules. Persistence, process timeouts and crash recovery are future work.
+**Status:** Phase 2 adds a foreground, single-user daemon and durable manual runs. Only `run` and `daemon` execute job commands. The planner and simulator remain side-effect free. No service installation or access to live cron or systemd schedules is required.
 
 ## Quickstart
 
@@ -39,6 +39,26 @@ Pass a single job or `{"jobs":[...]}`. Required fields are `id`, positive `revis
 - `simulate` includes both endpoints, with a default 1,000 ms step. `--jump at_ms:delta_ms` changes wall time once at an absolute point on the original timeline. Monotonic time continues unchanged. Runs finish on the first tick after their duration elapses (default zero, immediate). FIFO work starts before new arrivals. Overlap defaults to `Skip`; `Allow` and `{"Queue":{"max_depth":1}}` are alternatives.
 - Each tick considers the window since the highest wall time seen. `catch_up` defaults to `Skip`: only the newest non-gap match can run, and only within `--grace-ms N` of its intended time. Simulation defaults to the step minus 1 ms, so a 1,000 ms step accepts matches up to 999 ms late even after a clock jump. Use `--grace-ms 0` for exact ticks (the engine default). `Latest` and `{"Bounded":{"max_runs":2}}` retain the newest one or N matches regardless of grace.
 - Output is ordered by intended instant, then job ID within each tick. Simulations are limited to one million steps and reports to 100,000 records.
+
+## Run disposable jobs
+
+Use a trusted spec and private local directory. This example executes `echo` jobs:
+
+```sh
+D=$(mktemp -d /mnt/data/tmp/blood-ritual-demo-XXXXXXXX)
+"$R" run examples/demo-jobs.json --job heartbeat --state-dir "$D" --json
+"$R" daemon examples/demo-jobs.json --state-dir "$D" --tick-ms 100 --for-ms 2500
+"$R" status --state-dir "$D" --json
+"$R" logs --state-dir "$D" --job heartbeat --limit 5 --json
+```
+
+- `run` uses the current UTC millisecond as the intended time, requires an enabled job, and returns one attempt (exit 0 only for `Succeeded`). The manual run leaves the schedule cursor alone. A matching occurrence key cannot run twice.
+- `daemon` runs until SIGINT, SIGTERM or the optional positive `--for-ms` deadline. `--tick-ms` defaults to 1,000. New repeating schedules start at registration; past one-shots follow `catch_up`. Optional `misfire_grace_ms` overrides the default `Skip` grace (one tick in the daemon; the simulation setting in `simulate`).
+- Phase 2 executes one job at a time, in spec order. Long jobs delay later ticks, which apply catch-up. The simulator models parallel overlap and queue policies; the daemon has a single execution slot. `run` and `daemon` require exclusive access to the same store.
+- `status` and the daemon's shutdown summary report the schema, active writer, revision-specific watermarks and attempt counts. `logs` lists newest claims first, optionally filtered by `--job`, with a default limit of 20 (1–1,000). Both can read a running daemon. After a crash the first exclusive opener repairs the journal and records unfinished work as `Unknown`. Check external effects before manually retrying.
+- Use absolute executable paths for predictable lookup. `argv` is passed directly, `cwd` defaults to the caller's directory, stdin is null, and only named `env_allowlist` variables are passed. Jobs run with your permissions. Keep secrets out of command output: previews persist up to 4 KiB per stream. `timeout_ms` defaults to 60,000.
+
+See [store, recovery tests and synthetic measurements](docs/phase2-store-and-bench.md) for the durability boundary, limits and benchmark procedure.
 
 ## V0.1 goals
 

@@ -112,6 +112,15 @@ test "engine previously seen slots do not consume the latest match" {
     assert claimed(e.tick(at(10, 10))?) == [10]
 }
 
+test "engine per-job misfire grace overrides tick default and includes boundary" {
+    let p = interval("a", .Skip, .Skip)
+    p.job.misfire_grace_ms = .Some(4)
+    let e = Engine.new([p], 0, 0)
+    e.grace_ms = GraceMs(9)
+    assert claimed(e.tick(at(4, 0))?) == [0]
+    assert claimed(e.tick(at(15, 1))?).is_empty()
+}
+
 test "engine Latest ignores skipped gaps and handles both folds across rollback" {
     provide { std.sys.Host } {
         let job = ritual.spec.JobSpec {

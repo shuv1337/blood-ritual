@@ -1,7 +1,7 @@
 namespace ritual
 
 test "cli validates and simulates MemFs jobs through captured output" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test, std.sys.Signals.Test } {
         std.sys.write_text("a.json", r#"{"id":"once","revision":1,"schedule":{"type":"OneShot","at_utc_ms":100},"argv":["noop"]}"#)?
         assert execute(["validate", "a.json"])? == 0
         assert std.sys.Stdio.Capture.stdout_text()? == "valid: 1 job(s)\n"
@@ -17,7 +17,7 @@ test "cli validates and simulates MemFs jobs through captured output" {
 }
 
 test "cli malformed inputs and options fail cleanly" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test, std.sys.Signals.Test } {
         std.sys.write_text("bad", r#"{"jobs":[1]}"#)?
         assert execute(["validate", "bad", "--json"])? == 1
         let report = std.json.decode<Report>(std.sys.Stdio.Capture.stdout_text()?)?

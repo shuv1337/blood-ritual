@@ -1,0 +1,74 @@
+namespace ritual
+
+priv fn captured(move args: Vec<str>) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Stdio.CaptureControl }
+    fails { std.sys.IoError, std.Malformed } {
+    std.sys.Stdio.Capture.clear_stdout()
+    args.push("--json")
+    assert execute(args)? == 0
+    std.sys.Stdio.Capture.stdout_text()?
+}
+
+test "daemon bounded CLI restart does not repeat one-shot, status and filtered logs agree" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let dir = ritual.store.fixture()?
+            defer ritual.store.cleanup(dir)
+            let spec = "$dir/jobs.json"
+            let state = "$dir/state"
+            let job = ritual.spec.JobSpec {
+                id: "once", revision: 1, schedule: .OneShot(1), cwd: .Some(dir.clone()),
+                argv: ["/bin/sh", "-c", "echo tick >> calls; echo ok"], catch_up: .Latest
+            }
+            std.sys.write_text(spec, std.json.encode(job))?
+            for _ in 0..2u64 {
+                let response = captured(["daemon", spec.clone(), "--state-dir", state.clone(), "--for-ms", "500", "--tick-ms", "10"])?
+                let status = std.json.decode<ritual.daemon.Status>(response)?
+                assert status.counts.get("Succeeded")? == 1 && status.counts.get("Unknown")? == 0
+                assert !status.writer_active && status.watermarks.get("once@r1")? >= 1
+            }
+            assert std.sys.Fs.read_text("$dir/calls")? == "tick\n"
+            let status = captured(["status", "--state-dir", state.clone()])?
+            assert std.json.decode<ritual.daemon.Status>(status)?.counts.get("Succeeded")? == 1
+            assert (std.sys.Fs.stat(state)?.mode & 0o777) == 0o700
+            let log = captured(["logs", "--state-dir", state.clone(), "--job", "once", "--limit", "1"])?
+            let rows = std.json.decode<Vec<ritual.store.Attempt>>(log)?
+            assert rows.len() == 1 && rows[0].occurrence_id == "once@r1@1" && rows[0].stdout_preview == "ok\n"
+            assert captured(["logs", "--state-dir", state.clone(), "--job", "other"])? == "[]\n"
+            let manual = captured(["run", spec.clone(), "--job", "once", "--state-dir", state.clone()])?
+            assert std.json.decode<ritual.store.Attempt>(manual)?.attempt_id == 2
+            assert std.sys.Fs.read_text("$dir/calls")? == "tick\ntick\n"
+        }
+    }
+}
+
+test "daemon deadline cancels active child, status reports stale claim after restart" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let dir = ritual.store.fixture()?
+            defer ritual.store.cleanup(dir)
+            {
+                let s = ritual.store.open(dir, false)?
+                defer ritual.store.Store.close(move s)
+                assert s.claim(.{ job_id: "lost", schedule_revision: 1, intended_instant_utc_ms: 0 })?.is_some()
+            }
+            let spec = "$dir/job"
+            std.sys.write_text(spec, r#"{"id":"test","revision":1,"schedule":{"type":"OneShot","at_utc_ms":0},"catch_up":"Latest","argv":["/bin/sleep","30"]}"#)?
+            let text = captured(["daemon", spec.clone(), "--state-dir", dir.clone(), "--for-ms", "500"])?
+            let status = std.json.decode<ritual.daemon.Status>(text)?
+            assert status.counts.get("Cancelled")? == 1 && status.counts.get("Unknown")? == 1
+            let log = captured(["logs", "--state-dir", dir.clone(), "--limit", "1"])?
+            let rows = std.json.decode<Vec<ritual.store.Attempt>>(log)?
+            assert rows.len() == 1 && rows[0].signal == .Some(15)
+        }
+    }
+}
+
+test "daemon CLI refuses missing and out of bounds options" {
+    provide { std.sys.Clock.Test } {
+        assert (try ritual.cli.parse(["run", "file", "--state-dir", "dir"])).is_err()
+        assert (try ritual.cli.parse(["daemon", "file", "--state-dir", "dir", "--tick-ms", "0"])).is_err()
+        assert (try ritual.cli.parse(["status"])).is_err()
+        assert (try ritual.cli.parse(["logs", "--state-dir", "dir", "--limit", "1001"])).is_err()
+    }
+}
