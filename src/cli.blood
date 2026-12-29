@@ -4,10 +4,11 @@ pub const HELP: str = r#"Blood Ritual 0.1.0 — plan jobs without executing comm
 ritual validate <spec.json> [--json]
 ritual next <spec.json> [--from TIME] [--count N] [--json]
 ritual simulate <spec.json> --from TIME --to TIME [--step-ms N]
-    [--jump at_ms:delta_ms] [--run-duration-ms N] [--json]
+    [--grace-ms N] [--jump at_ms:delta_ms] [--run-duration-ms N] [--json]
 TIME: RFC3339 or signed epoch milliseconds. next excludes TIME (default: now),
 count per job (default: 1). simulate includes both endpoints, steps by 1000 ms,
 and jumps once at an absolute epoch millisecond on the original timeline.
+Skip allows the newest match to be up to step minus 1 ms late by default.
 "#
 
 @derive(Copy)
@@ -20,6 +21,7 @@ pub struct Options {
     to_ms: i64 = 0
     count: u64 = 1
     step: i64 = 1000
+    grace_ms: ritual.engine.GraceMs = 0
     duration: u64 = 0
     jump: Option<Jump> = .None
 }
@@ -62,6 +64,10 @@ pub fn parse(args: Vec<str>) -> Options needs { std.sys.Clock } fails { ritual.s
                 opts.step = std.num.parse_i64(value) ?? fail invalid
                 if opts.step <= 0 { fail error(flag, "expected positive step") }
             },
+            "--grace-ms" if sim => {
+                let ms = std.num.parse_i64(value) ?? fail invalid
+                opts.grace_ms = ritual.engine.GraceMs.check(ms) ?? fail error(flag, "expected nonnegative grace")
+            },
             "--run-duration-ms" if sim => { opts.duration = std.num.parse_u64(value) ?? fail invalid },
             "--jump" if sim => { opts.jump = .Some(jump_arg(value) ?? fail invalid) },
             _ => fail error(flag, "unexpected option")
@@ -69,6 +75,7 @@ pub fn parse(args: Vec<str>) -> Options needs { std.sys.Clock } fails { ritual.s
     }
     if next && !seen.contains("--from") { opts.from_ms = ritual.engine.now().wall_utc_ms }
     if sim {
+        if !seen.contains("--grace-ms") { opts.grace_ms = ritual.engine.GraceMs(opts.step - 1) }
         if !seen.contains("--from") || !seen.contains("--to") || opts.to_ms < opts.from_ms {
             fail error("simulate", "require --from and --to in ascending order")
         }
@@ -102,6 +109,7 @@ pub fn predict(opts: Options, plans: Vec<ritual.spec.Plan>) -> Vec<ritual.Event>
 
 pub fn simulate(opts: Options, move plans: Vec<ritual.spec.Plan>) -> Vec<ritual.Event> fails { ritual.schedule.WindowTooLarge } {
     let engine = ritual.engine.Engine.new(move plans, opts.from_ms, opts.duration)
+    engine.grace_ms = opts.grace_ms
     let base = opts.from_ms
     let events = Vec.new<ritual.Event>()
     while base <= opts.to_ms {

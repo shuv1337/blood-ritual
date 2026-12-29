@@ -21,9 +21,12 @@ pub struct State {
     queue: std.VecDeque<ritual.OccurrenceId> = std.VecDeque.new<ritual.OccurrenceId>()
 }
 
+pub type GraceMs = i64 where self >= 0
+
 pub struct Engine {
     jobs: Vec<State>
     duration_ms: u64
+    grace_ms: GraceMs = 0
 }
 
 /// Start just before the inclusive first tick.
@@ -74,7 +77,7 @@ priv fn dispatch(mut state: State, mut events: Vec<ritual.Event>, tick: Tick, mo
     }
 }
 
-priv fn process(mut state: State, slots: Vec<ritual.schedule.Slot>, mut events: Vec<ritual.Event>, tick: Tick, duration: u64) {
+priv fn process(mut state: State, slots: Vec<ritual.schedule.Slot>, mut events: Vec<ritual.Event>, tick: Tick, duration: u64, grace_ms: GraceMs) {
     retire(mut state, mut events, tick, duration)
     state.high_water = std.num.max(state.high_water, tick.wall_utc_ms)
     let remaining = 0u64
@@ -83,13 +86,16 @@ priv fn process(mut state: State, slots: Vec<ritual.schedule.Slot>, mut events: 
     }
     for slot in slots {
         let id = ritual.identity(state.plan.job, slot.ms)
-        if !state.seen.insert(id.clone()) { continue }
+        if !state.seen.insert(id.clone()) {
+            if !slot.skipped_gap { remaining -= 1 }
+            continue
+        }
         if slot.skipped_gap {
             emit(mut events, tick, id, .SkippedDstGap)
             continue
         }
         let keep = match state.plan.job.catch_up {
-            .Skip => slot.ms == tick.wall_utc_ms,
+            .Skip => remaining == 1 && tick.wall_utc_ms.saturating_sub(slot.ms) <= grace_ms,
             .Latest => remaining == 1,
             .Bounded(max_runs) => remaining <= max_runs
         }
@@ -116,7 +122,7 @@ pub fn Engine.tick(mut engine: Engine, tick: Tick) -> Vec<ritual.Event> fails { 
     }
     let events = Vec.new<ritual.Event>()
     for i in 0..engine.jobs.len() {
-        process(mut engine.jobs[i], windows[i], mut events, tick, engine.duration_ms)
+        process(mut engine.jobs[i], windows[i], mut events, tick, engine.duration_ms, engine.grace_ms)
     }
     events.sort_by { a, b => ritual.compare(a, b) }
     events

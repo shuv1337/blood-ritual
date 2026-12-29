@@ -45,7 +45,9 @@ priv fn field(s: str, low: u64, high: u64) -> Option<u64> {
             let pair = parts[0].split("-")
             if pair.is_empty() || pair.len() > 2 || (pair.len() == 1 && parts.len() == 2) { return .None }
             start = value(pair[0], low, high)?
-            end = if pair.len() == 2 { value(pair[1], low, high)? } else { start }
+            end = if pair.len() == 1 { start }
+                else if high == 7 && pair[1] == "SUN" { 7u64 }
+                else { value(pair[1], low, high)? }
             if end < start { return .None }
         }
         for i in start..=end {
@@ -76,7 +78,7 @@ pub fn parse(expr: str) -> Option<Cron> {
         days: field(f[2], 1, 31)?,
         months: field(f[3], 1, 12)?,
         weekdays: field(f[4], 0, 7)?,
-        union_days: !f[2].starts_with("*") && !f[4].starts_with("*")
+        union_days: f[2] != "*" && f[4] != "*"
     })
 }
 

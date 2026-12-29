@@ -27,6 +27,7 @@ test "cli malformed inputs and options fail cleanly" {
         assert execute(["next", "bad", "--count", "0"])? == 2
         assert execute(["simulate", "bad", "--from", "0", "--to", "20", "--jump", "3:x"])? == 2
         assert execute(["simulate", "bad", "--from", "0", "--to", "20", "--step-ms", "0"])? == 2
+        assert execute(["simulate", "bad", "--from", "0", "--to", "20", "--grace-ms", "-1"])? == 2
         assert execute(["simulate", "bad", "--to", "20"])? == 2
         assert execute(["validate", "bad", "--count", "1"])? == 2
     }

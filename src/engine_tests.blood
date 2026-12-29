@@ -75,6 +75,65 @@ test "engine overlap matrix and FIFO before new work" {
     }
 }
 
+test "engine queue drains two waiting runs in FIFO order" {
+    let e = Engine.new([interval("a", .Skip, .Queue(2))], 0, 30)
+    assert claimed(e.tick(at(0, 0))?) == [0]
+    assert e.tick(at(10, 10))?[0].outcome == .Queued
+    assert e.tick(at(20, 20))?[0].outcome == .Queued
+    assert claimed(e.tick(at(20, 30))?) == [10]
+    assert claimed(e.tick(at(20, 60))?) == [20]
+}
+
+test "engine Skip handles off-grid starts and jumps with simulation grace" {
+    provide { std.sys.Clock.Test } {
+        let args: Vec<str> = ["simulate", "a", "--from", "2", "--to", "42", "--step-ms", "5", "--jump", "22:2"]
+        let opts = ritual.cli.parse(args)?
+        assert opts.grace_ms == 4
+        assert claimed(ritual.cli.simulate(opts, [interval("a", .Skip, .Allow)])?) == [10, 20, 30, 40]
+        args.push("--grace-ms")
+        args.push("0")
+        assert claimed(ritual.cli.simulate(ritual.cli.parse(args)?, [interval("a", .Skip, .Allow)])?).is_empty()
+    }
+    let e = Engine.new([interval("a", .Skip, .Allow)], 0, 0)
+    e.grace_ms = GraceMs(4)
+    assert claimed(e.tick(at(0, 0))?) == [0]
+    let jumped = e.tick(at(25, 5))?
+    assert jumped.len() == 2 && jumped[0].outcome == .SkippedCatchUp && jumped[1].outcome == .SkippedCatchUp
+    assert claimed(e.tick(at(30, 10))?) == [30]
+    e.grace_ms = GraceMs(50)
+    assert claimed(e.tick(at(52, 15))?) == [50]
+}
+
+test "engine previously seen slots do not consume the latest match" {
+    let p = interval("a", .Latest, .Allow)
+    let seen = ritual.identity(p.job, 0)
+    let e = Engine.new([p], 0, 0)
+    assert e.jobs[0].seen.insert(move seen)
+    assert claimed(e.tick(at(10, 10))?) == [10]
+}
+
+test "engine Latest ignores skipped gaps and handles both folds across rollback" {
+    provide { std.sys.Host } {
+        let job = ritual.spec.JobSpec {
+            id: "dst", revision: 1, argv: ["demo"], timezone: "America/New_York",
+            schedule: .Cron("30 1,2 * * *"), catch_up: .Latest, dst_fold: .Both
+        }
+        let errors = Vec.new<ritual.spec.Diagnostic>()
+        let plans = ritual.spec.validate(.{ jobs: [job] }, mut errors)
+        assert errors.is_empty()
+        let .Some(spring) = ritual.tz.parse("2026-03-08T06:30:00Z") else { assert false; return }
+        let .Some(fall) = ritual.tz.parse("2026-11-01T05:30:00Z") else { assert false; return }
+        let e = Engine.new(plans.clone(), spring, 0)
+        let batch = e.tick(at(spring + 3600000, 0))?
+        assert claimed(batch) == [spring] && batch[2].outcome == .SkippedDstGap
+        let f = Engine.new(move plans, fall, 0)
+        assert claimed(f.tick(at(fall, 0))?) == [fall]
+        assert f.tick(at(fall - 1, 1))?.is_empty()
+        assert f.tick(at(fall, 2))?.is_empty()
+        assert claimed(f.tick(at(fall + 3600000, 3))?) == [fall + 3600000]
+    }
+}
+
 test "engine seeded histories agree with independent interval model" (seed: u64, mut t: std.Tape) {
     let depth = t.pick(5) + 1
     let bound = t.pick(4) + 1
@@ -85,31 +144,45 @@ test "engine seeded histories agree with independent interval model" (seed: u64,
     let e = Engine.new([a.clone(), b.clone(), c.clone()], 0, duration)
     let reversed = Engine.new([c, b, a], 0, duration)
     let started = Set.new<ritual.OccurrenceId>()
+    let completed = Set.new<ritual.OccurrenceId>()
+    let pending = Set.new<ritual.OccurrenceId>()
     let wall = 0i64
     let mono = 0u64
     let next_index = 0i64
-    for i in 0..50u64 {
-        if i > 0 { wall += t.pick(130).to_i64() - 45 }
-        mono += t.pick(20)
+    // Freeze wall time after generation and drain the active run and FIFO.
+    for i in 0..(51u64 + depth) {
+        if i > 0 && i < 50 { wall += t.pick(130).to_i64() - 45 }
+        mono += if i < 50 { t.pick(20) } else { duration }
         let events = e.tick(at(wall, mono))?
         assert reversed.tick(at(wall, mono))? == events
         let expected = Vec.new<i64>()
         while next_index * 10 <= wall {
+            for job in ["a", "b", "c"] {
+                assert pending.insert(.{ job_id: job.clone(), schedule_revision: 3, intended_instant_utc_ms: next_index * 10 })
+            }
             if next_index + bound.to_i64() > wall / 10 { expected.push(next_index * 10) }
             next_index += 1
         }
         let actual = Vec.new<i64>()
         for event in events {
+            match event.outcome {
+                .Claimed | .SkippedCatchUp | .SkippedOverlap | .DroppedQueueFull => { assert pending.remove(event.id) },
+                .Queued => { assert pending.contains(event.id) },
+                .Completed => { assert started.contains(event.id) && completed.insert(event.id.clone()) },
+                .Scheduled | .SkippedDstGap => { assert false }
+            }
             if event.outcome == .Claimed {
                 assert started.insert(event.id.clone())
                 if event.id.job_id == "a" { actual.push(event.id.intended_instant_utc_ms) }
             }
         }
         assert actual == expected && actual.len() <= bound
+        assert pending.len() == e.jobs[1].queue.len()
         assert e.jobs[1].queue.len() <= depth && e.jobs[1].active.len() <= 1
         assert e.jobs[2].active.len() <= 1
         if i == 0 {
             assert events[0].id.job_id == "a" && events[1].id.job_id == "b" && events[2].id.job_id == "c"
         }
     }
+    assert pending.len() == 0 && completed.len() == started.len()
 }

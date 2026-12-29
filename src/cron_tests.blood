@@ -8,9 +8,39 @@ test "cron lists, steps, aliases, weekdays and union" {
     assert c.matches_day(std.time.days_from_civil(std.time.parse_date("2025-02-01")?))
     assert c.matches_day(std.time.days_from_civil(std.time.parse_date("2025-02-03")?))
     assert !c.matches_day(std.time.days_from_civil(std.time.parse_date("2025-02-08")?))
-    for alias in ["@daily", "@hourly", "@weekly", "@monthly", "@yearly", "@annually"] {
-        assert parse(alias).is_some()
+}
+
+test "cron macro masks" {
+    for alias in ["@hourly", "@daily", "@weekly", "@monthly", "@yearly", "@annually"] {
+        let .Some(c) = parse(alias) else { assert false; return }
+        let yearly = alias == "@yearly" || alias == "@annually"
+        assert c.minutes == 1 && !c.union_days
+        assert c.hours == (if alias == "@hourly" { 0xffffffu64 } else { 1u64 })
+        assert c.days == (if yearly || alias == "@monthly" { 2u64 } else { 0xfffffffeu64 })
+        assert c.months == (if yearly { 2u64 } else { 0x1ffeu64 })
+        assert c.weekdays == (if alias == "@weekly" { 1u64 } else { 0x7fu64 })
     }
+}
+
+test "cron stepped wildcards and lists restrict both day fields" {
+    let .Some(odd) = parse("0 0 */2 * MON") else { assert false; return }
+    let .Some(feb) = parse("0 0 29 2 */7") else { assert false; return }
+    let sunday = std.time.days_from_civil(std.time.parse_date("2026-02-01")?)
+    assert odd.matches_day(sunday) && odd.matches_day(sunday + 1)
+    assert !odd.matches_day(sunday + 3)
+    assert feb.matches_day(sunday) && !feb.matches_day(sunday + 1)
+    assert feb.matches_day(std.time.days_from_civil(std.time.parse_date("2024-02-29")?))
+    for expr in ["0 0 *,1 * MON", "0 0 1,* * MON"] {
+        let .Some(c) = parse(expr) else { assert false; return }
+        assert c.matches_day(sunday + 3)
+    }
+}
+
+test "cron ranges step from their lower bound and end on Sunday" {
+    let .Some(c) = parse("1-10/3 0 * * MON-SUN") else { assert false; return }
+    assert c.minutes == 0x492 && c.weekdays == 0x7f
+    let .Some(weekend) = parse("0 0 * * FRI-SUN") else { assert false; return }
+    assert weekend.weekdays == 0x61
 }
 
 test "cron rejects malformed fields" {
