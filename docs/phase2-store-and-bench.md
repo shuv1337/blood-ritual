@@ -83,8 +83,8 @@ There are 21 independent launches per CLI measurement and 11 per recovery measur
 
 | Resource or rate | Ritual | Python | Node |
 | --- | ---: | ---: | ---: |
-| `next` end-to-end events/s | 1,049,000 | 30,217 | — |
-| Recovery end-to-end attempts/s | 15,611 | 8,669 | — |
+| `next` end-to-end events/s | 1,049,000 | 30,218 | — |
+| Recovery end-to-end attempts/s | 15,611 | 8,670 | — |
 | Idle RSS / PSS (KiB), 17 jobs | 3,288 / 1,190 | 19,228 / 11,194 | — |
 | Idle CPU slices in 2 s | 20 | 21 | — |
 | Idle voluntary / involuntary switches in 2 s | 20 / 0 | 20 / 1 | — |
