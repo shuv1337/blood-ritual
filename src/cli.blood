@@ -1,6 +1,6 @@
 namespace ritual.cli
 
-pub const HELP: str = r#"Blood Ritual 0.2.1 — plan and run local jobs
+pub const HELP: str = r#"Blood Ritual 0.2.2 — plan and run local jobs
 ritual validate <spec.json> [--json]
 ritual next <spec.json> [--from TIME] [--count N] [--json]
 ritual simulate <spec.json> --from TIME --to TIME [--step-ms N]
