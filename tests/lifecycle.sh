@@ -2,6 +2,8 @@
 # Process-level companion to the Blood tests. Signal only our own Popen child.
 set -euo pipefail
 umask 077
+binary=$(realpath "${RITUAL_BIN:-/mnt/data/build/blood-ritual/ritual}")
+test -x "$binary"
 dir=$(mktemp -d /mnt/data/tmp/blood-ritual-test-XXXXXXXX)
 cleanup() {
     [[ "$(realpath -m "${dir:?}")" == /mnt/data/tmp/blood-ritual-test-* ]] &&
@@ -10,17 +12,18 @@ cleanup() {
 trap cleanup EXIT
 cd "${dir:?}"
 export TMPDIR="$dir" RITUAL_TEST_SECRET=hidden
-python3 -IB - <<'PY'
+python3 -IB - "$binary" <<'PY'
 import json
 import os
 from pathlib import Path
 import signal
 from statistics import median
 import subprocess
+import sys
 import time
 import zlib
 
-binary = "/mnt/data/build/blood-ritual/ritual"
+binary = sys.argv[1]
 assert subprocess.check_output([binary, "--version"]) == b"ritual 0.2.1\n"
 
 def write(spec):
@@ -90,7 +93,7 @@ subprocess.check_output(daemon("concurrent", "--for-ms", "2100"), timeout=5)
 rows = query("concurrent")
 long = next(r for r in rows if r["job_id"] == "slow")
 timed = next(r for r in rows if r["job_id"] == "timeout")
-assert long["state"] == "Succeeded" and timed["state"] == "TimedOut" and timed["signal"] == 9
+assert long["state"] == "Succeeded" and timed["state"] == "TimedOut" and timed["signal"] == signal.SIGKILL
 assert 240 <= timed["finished_utc_ms"] - timed["started_utc_ms"] < 1000
 early = [r for r in rows if r["job_id"] == "fast" and r["state"] == "Succeeded"
          and r["finished_utc_ms"] < long["finished_utc_ms"]]

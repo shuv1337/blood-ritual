@@ -82,9 +82,9 @@ test "runner monotonic timeout sends TERM then escalates to KILL" {
     provide { std.sys.Host } {
         let start = ritual.engine.now().monotonic_ms
         let normal = once(["/bin/sleep", "10"], 100, 150)?
-        assert normal.state == .TimedOut && normal.signal == .Some(15)
+        assert normal.state == .TimedOut && normal.signal == .Some(std.os.SIGTERM.to_u8())
         let trap = once(["/bin/sh", "-c", "trap '' TERM; exec /bin/sleep 10"], 100, 400)?
-        assert trap.state == .TimedOut && trap.signal == .Some(9)
+        assert trap.state == .TimedOut && trap.signal == .Some(std.sys.SIGKILL.to_u8())
         let elapsed = ritual.engine.now().monotonic_ms - start
         assert elapsed >= 590 && elapsed < 3000
     }

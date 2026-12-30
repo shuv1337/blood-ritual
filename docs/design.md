@@ -16,7 +16,7 @@ Cron gives us time-based dispatch but no durable run lifecycle, no recovery stor
 
 ## Milestones
 
-1. Pin Blood 0.0.26; read exact guide, standard-library, build help, current task/process/clock/SQLite APIs. Build a pure-Blood schedule/occurrence engine and deterministic tests (cron grammar, UTC calendar, gaps/folds and catch-up).
+1. Pin Blood 0.0.28; read exact guide, standard-library, build help, current task/process/clock/SQLite APIs. Build a pure-Blood schedule/occurrence engine and deterministic tests (cron grammar, UTC calendar, gaps/folds and catch-up).
 2. Single-process daemon, durable store, safe subprocess lifecycle, CLI and fixtures. Test real restart and cancellation in isolated temporary state only.
 3. Local RPC/MCP and agent handoff paths. Add native packages for Linux and later macOS ARM64. Import/export existing jobs read-only and dry-run diff; migrate individually only after readiness approval.
 4. Optional DAGs/dependencies, job groups, artifacts, notifications, a native UI, cross-host scheduling and leases as separately scoped features. No production cron migration or fleet daemon startup without explicit approval.

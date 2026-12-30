@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="docs/media/hero.svg" width="100%" alt="Blood Ritual. A durable job scheduler in pure Blood 0.0.26. Every run is claimed on disk before it starts. Zero FFI. Version 0.2.1 has concurrent supervision, SIGHUP live reload and bounded journal compaction. The CLI starts in 0.45 ms, the idle daemon uses 1.2 MiB PSS with 17 jobs, and the executable is 1.0 MB.">
+<img src="docs/media/hero.svg" width="100%" alt="Blood Ritual. A durable job scheduler in pure Blood 0.0.28. Every run is claimed on disk before it starts. Zero FFI. Version 0.2.1 has concurrent supervision, SIGHUP live reload and bounded journal compaction. The CLI starts in 0.45 ms, the idle daemon uses 1.2 MiB PSS with 17 jobs, and the executable is 1.0 MB.">
 
-<a href="https://github.com/shuv1337/blood-ritual/releases/tag/v0.2.1"><img alt="Ritual v0.2.1" src="https://img.shields.io/badge/ritual-v0.2.1-e11d38?style=flat-square&amp;labelColor=0a0809"></a> <img alt="Blood 0.0.26" src="https://img.shields.io/badge/blood-0.0.26-e11d38?style=flat-square&amp;labelColor=0a0809"> <img alt="Pure Blood · Zero FFI" src="https://img.shields.io/badge/Pure%20Blood-Zero%20FFI-e11d38?style=flat-square&amp;labelColor=0a0809"> <img alt="48 tests" src="https://img.shields.io/badge/tests-48-e11d38?style=flat-square&amp;labelColor=0a0809"><br>
+<a href="https://github.com/shuv1337/blood-ritual/releases/tag/v0.2.1"><img alt="Ritual v0.2.1" src="https://img.shields.io/badge/ritual-v0.2.1-e11d38?style=flat-square&amp;labelColor=0a0809"></a> <img alt="Blood 0.0.28" src="https://img.shields.io/badge/blood-0.0.28-e11d38?style=flat-square&amp;labelColor=0a0809"> <img alt="Pure Blood · Zero FFI" src="https://img.shields.io/badge/Pure%20Blood-Zero%20FFI-e11d38?style=flat-square&amp;labelColor=0a0809"> <img alt="48 tests" src="https://img.shields.io/badge/tests-48-e11d38?style=flat-square&amp;labelColor=0a0809"><br>
 <img alt="1.0 MB binary" src="https://img.shields.io/badge/binary-1.0%20MB-e11d38?style=flat-square&amp;labelColor=0a0809"> <img alt="1.2 MiB idle PSS" src="https://img.shields.io/badge/idle%20PSS-1.2%20MiB-e11d38?style=flat-square&amp;labelColor=0a0809"> <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-e11d38?style=flat-square&amp;labelColor=0a0809"></a>
 
 [What you get](#what-you-get) · [Numbers](#numbers) · [Architecture](#architecture) · [Contracts](#contracts--trust-boundaries) · [Try it](#try-it) · [What works](#what-works) · [What doesn't](#what-doesnt-yet)
@@ -24,6 +24,8 @@
 - **One executable.** About 1 MB. Every command accepts `--json`.
 
 ## Numbers
+
+The startup and memory figures above and the results below come from the published Linux build compiled with Blood 0.0.26. The current source pins Blood 0.0.28.
 
 <img src="docs/media/bench.svg" width="100%" alt="Ritual v0.2.1 medians against a Python reference with matched durability. CLI startup (version) 19.0 times faster. strict validate (1 job) 53.6 times faster. 1,000 IANA DST events 34.7 times faster. idle memory (PSS, 17 jobs) 9.4 times lighter. compacted status (10k to 5k) 39.6 times faster. compacted logs (10k to 5k) 41.5 times faster. durable run (initialized) 1.5 times faster. recover 1,000 attempts 1.8 times faster. Exact values follow in the README.">
 
@@ -224,10 +226,11 @@ The log shows state and exit codes but no output preview, because this job reads
 
 <br>
 
-You need Blood **0.0.26**, `ionice`, `nice` and Python 3. This test setup needs writable `/mnt/data` directories. The first package fetch may need network access. Run from the checkout root.
+You need Blood **0.0.28**, `ionice`, `nice` and Python 3. This test setup needs writable `/mnt/data` directories. The first package fetch may need network access. Run from the checkout root.
 
 ```sh
-B="$HOME/.blood/versions/0.0.26-linux-x86_64/blood"
+blood toolchain install 0.0.28
+B="$HOME/.blood/toolchains/v0.0.28/blood"
 export TMPDIR=/mnt/data/tmp XDG_CACHE_HOME=/mnt/data/cache/blood-ritual
 export BLOOD_PKG_CACHE="$XDG_CACHE_HOME/pkgs" BLOOD_JOBS=2
 mkdir -p "$TMPDIR" "$BLOOD_PKG_CACHE" /mnt/data/build/blood-ritual
@@ -237,7 +240,7 @@ ionice -c3 nice -n 19 "$B" check
 ionice -c3 nice -n 19 "$B" lint
 ionice -c3 nice -n 19 "$B" test
 ionice -c3 nice -n 19 "$B" build ritual.main --release -o "$R"
-tests/lifecycle.sh
+RITUAL_BIN="$R" tests/lifecycle.sh
 ```
 
 </details>
