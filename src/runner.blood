@@ -54,7 +54,7 @@ priv fn signal_error(code: i32) -> bool fails { std.sys.IoError } {
     fail std.sys.io_of(code, "signal child")
 }
 
-// Blood 0.0.26 Process.kill accepts only positive PIDs. Use the system
+// Blood 0.0.28 Process.kill accepts only positive PIDs. Use the system
 // utility for the group, falling back to the leader and IoChild.abort.
 priv fn send(pid: u32, sig: i32) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
     if pid <= 1 || pid.to_u64() > std.sys.PID_MAX || sig <= 0 {
@@ -146,7 +146,7 @@ pub fn poll(mut r: RunningChild, stop: bool) -> bool needs { std.sys.Clock, std.
         r.escalate = now.saturating_add(r.grace)
     }
     if now >= r.escalate {
-        if !send(r.child.pid(), 9)? { r.diagnostic.push("SIGKILL denied (EPERM)\n") }
+        if !send(r.child.pid(), std.sys.SIGKILL)? { r.diagnostic.push("SIGKILL denied (EPERM)\n") }
         r.escalate = std.u64.MAX
     }
     false

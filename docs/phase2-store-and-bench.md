@@ -39,20 +39,24 @@ Revisit `bsqlite` for indexed history, compaction or multiple writers. No projec
 
 `argv_command` plus `spawn_io` starts a child in its own process group. `Command.env = .Some(entries)` replaces inheritance even when empty. Captured pipes alternate zero-timeout reads, retaining at most 4,096 bytes each and discarding overflow while continuing to drain. Malformed UTF-8 becomes replacement characters, with the resulting text capped at a character boundary. Output is job-controlled. Ritual never logs the environment or command line as metadata.
 
-`Clock.wall` determines due slots. `Clock.now` drives tick deadlines and timeouts. The daemon waits until the nearest known wall-clock occurrence, the next periodic tick, a signal or shutdown, whichever comes first. A deadline scan starts a new periodic wait, so the old tick grid does not cause a second immediate wake. The periodic tick still bounds wall-clock rechecks and remains the default misfire grace. Saturated schedules retry on retirement or a tick; they do not arm an already-passed deadline. Active children still get a fixed pipe-read budget and waits of at most 2 ms. Jobs with `env` or `env_file` entries suppress output previews. Timeout, shutdown or expiry sends SIGTERM to the process group, then SIGKILL if still alive after `kill_grace_ms` (default 150 ms). Blood 0.0.26 limits `Process.kill` to positive PIDs, so Ritual uses `/bin/kill` with literal arguments and an empty environment for group delivery. If that fails it signals the leader and relies on group cleanup. On EPERM, Ritual keeps supervising until exit and records the denial with the final result. This can delay shutdown indefinitely.
+`Clock.wall` determines due slots. `Clock.now` drives tick deadlines and timeouts. The daemon waits until the nearest known wall-clock occurrence, the next periodic tick, a signal or shutdown, whichever comes first. A deadline scan starts a new periodic wait, so the old tick grid does not cause a second immediate wake. The periodic tick still bounds wall-clock rechecks and remains the default misfire grace. Saturated schedules retry on retirement or a tick; they do not arm an already-passed deadline. Active children still get a fixed pipe-read budget and waits of at most 2 ms. Jobs with `env` or `env_file` entries suppress output previews.
+
+Timeout, shutdown or expiry sends SIGTERM to the process group, then SIGKILL if still alive after `kill_grace_ms` (default 150 ms). Blood 0.0.28 limits `Process.kill` to positive PIDs, so Ritual uses `/bin/kill` with literal arguments and an empty environment for group delivery. If that fails it signals the leader and relies on group cleanup. On EPERM, Ritual keeps supervising until exit and records the denial with the final result. This can delay shutdown indefinitely.
 
 Use `exec` in wrappers: the owned `IoChild` is aborted on scope exit to reap on errors and kill remaining group members. Detached descendants can escape. Blocking filesystem calls, spawn and OS scheduling can extend a deadline. A hard daemon death cannot guarantee termination of its children or exactly-once external effects.
 
 ## Reproduction
 
-Use the Blood 0.0.26 release build from [Try it](../README.md#try-it). On Linux with Python 3, IANA zoneinfo and util-linux (`findmnt`; `lsblk` for storage metadata):
+For a new run, follow **Build and test from source** under [Try it](../README.md#try-it) with Blood 0.0.28. The measurements below used Blood 0.0.26. On Linux with Python 3, IANA zoneinfo and util-linux (`findmnt`; `lsblk` for storage metadata):
 
 ```sh
 tests/lifecycle.sh
 bench/run-bench.sh > results.json
 ```
 
-The harness waits for one-minute load below 4.8 before each timed window. It uses a private `/mnt/data/tmp/blood-ritual-bench-*` directory and its own disposable processes. `RITUAL_BIN` overrides the default release executable. To include the fixed-tick control, set `RITUAL_BASELINE` to the release executable from tag `v0.2.0` (`948970d`). To repeat the historical manual-run workload with the durable comparator on the same filesystem, set `RITUAL_V010` to the executable from tag `v0.1.0` (`53d3f4e`). The harness records hashes of the supplied artifacts. `strace` enables a separate syscall profile. Node, when installed, adds launch and validation measurements.
+Both scripts accept `RITUAL_BIN` to override the default release executable. The benchmark records the Blood version from `package.blood`. If the selected binary was built with a different compiler, set `RITUAL_BLOOD_VERSION` to that version.
+
+The harness waits for one-minute load below 4.8 before each timed window. It uses a private `/mnt/data/tmp/blood-ritual-bench-*` directory and its own disposable processes. To include the fixed-tick control, set `RITUAL_BASELINE` to the release executable from tag `v0.2.0` (`948970d`). To repeat the historical manual-run workload with the durable comparator on the same filesystem, set `RITUAL_V010` to the executable from tag `v0.1.0` (`53d3f4e`). The harness records hashes of the supplied artifacts. `strace` enables a separate syscall profile. Node, when installed, adds launch and validation measurements.
 
 ### Matched workloads
 

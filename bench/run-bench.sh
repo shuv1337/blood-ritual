@@ -7,6 +7,9 @@ here=$(dirname "$(realpath "$0")")
 bin=${RITUAL_BIN:-/mnt/data/build/blood-ritual/ritual}
 bin=$(realpath "$bin")
 test -x "$bin"
+# The Ritual CLI reports its own version only. Use the checkout's pin for local builds.
+blood_version=${RITUAL_BLOOD_VERSION:-$(awk -F'"' '/^[[:space:]]*toolchain:/ {print $2}' "$here/../package.blood")}
+test -n "$blood_version"
 for name in RITUAL_BASELINE RITUAL_V010; do
     if [[ -n ${!name:-} ]]; then
         export "$name=$(realpath "${!name}")"
@@ -22,4 +25,4 @@ cleanup() {
 trap cleanup EXIT
 cd "${dir:?}"
 export TMPDIR="$dir"
-python3 -EsB "$here/measure.py" "$bin"
+python3 -EsB "$here/measure.py" "$bin" "$blood_version"

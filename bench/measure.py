@@ -485,7 +485,7 @@ def metadata():
                 cpu=cpu, kernel=platform.release(), architecture=platform.machine(),
                 filesystem=command(["findmnt", "-n", "-o", "FSTYPE", "-T", "."]).strip(),
                 storage_transports=transports,
-                tzdata=tzdata, blood="0.0.26", ritual=version, binary_sha256=binaries,
+                tzdata=tzdata, blood=sys.argv[2], ritual=version, binary_sha256=binaries,
                 python=platform.python_version(), node=command([NODE, "--version"]).strip() if NODE else None,
                 cache="warm filesystem; new process per CLI sample",
                 fixed_tick_base="948970d6bdb35721ca8c5e7356d98655932afca5" if BASE else None,

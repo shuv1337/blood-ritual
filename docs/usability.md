@@ -2,6 +2,8 @@
 
 Start with [the demo](../README.md#try-it). Only `run` and `daemon` execute a job. All commands accept `--json`. Exit codes are 0 for success, 1 for input or execution failure and 2 for usage errors. A manual `run` succeeds only for `Succeeded`.
 
+The prebuilt CLI runs without a compiler. To build from source, use Blood 0.0.28 as pinned in [package.blood](../package.blood).
+
 ## Define a job
 
 Pass a single object or `{"jobs":[...]}`. Use a unique `id`, a positive `revision`, a `schedule` and a nonempty `argv`. Unknown fields fail decoding. Disabled jobs still undergo validation. See the [interval and one-shot bundle](../examples/demo-jobs.json) and the [spring gap](../examples/dst-spring-forward.json) and [fall fold](../examples/dst-fall-back.json) jobs.
