@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/shuv1337/blood-ritual.svg)](https://bloodpkg.org/pkg/shuv1337/blood-ritual/)
+
 <div align="center">
 
 <img src="docs/media/hero.svg" width="100%" alt="Blood Ritual. A durable job scheduler in pure Blood 0.0.26. Every run is claimed on disk before it starts. Zero FFI. Version 0.2.1 has concurrent supervision, SIGHUP live reload and bounded journal compaction. The CLI starts in 0.45 ms, the idle daemon uses 1.2 MiB PSS with 17 jobs, and the executable is 1.0 MB.">
